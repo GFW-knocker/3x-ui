@@ -28,8 +28,8 @@ func TestRecordLocalClientIps_RoundTripByGuid(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("want 2 entries, got %v", got)
 	}
-	if got[0].IP != "1.1.1.1" { // newest-first ordering
-		t.Fatalf("want newest first, got %v", got)
+	if got[0].IP != "2.2.2.2" || got[0].Timestamp != now-10 || got[1].IP != "1.1.1.1" || got[1].Timestamp != now {
+		t.Fatalf("want ascending timestamps, got %v", got)
 	}
 }
 
@@ -103,8 +103,8 @@ func TestGetClientIpNodeAttribution_NewestGuidWins(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record gA: %v", err)
 	}
-	if err := svc.MergeClientIpsByGuid(nil, map[string]map[string][]model.ClientIpEntry{
-		"gB": {"u@x": {{IP: "9.9.9.9", Timestamp: now}}},
+	if err := svc.RecordLocalClientIps("gB", map[string][]model.ClientIpEntry{
+		"u@x": {{IP: "9.9.9.9", Timestamp: now}},
 	}); err != nil {
 		t.Fatalf("merge gB: %v", err)
 	}
@@ -145,8 +145,8 @@ func TestGetClientIpsWithNodes_LabelsNodes(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record local: %v", err)
 	}
-	if err := svc.MergeClientIpsByGuid(nil, map[string]map[string][]model.ClientIpEntry{
-		"node-guid": {"u@x": {{IP: "2.2.2.2", Timestamp: now}}},
+	if err := svc.RecordLocalClientIps("node-guid", map[string][]model.ClientIpEntry{
+		"u@x": {{IP: "2.2.2.2", Timestamp: now}},
 	}); err != nil {
 		t.Fatalf("merge node: %v", err)
 	}

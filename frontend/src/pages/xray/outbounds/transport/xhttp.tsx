@@ -2,11 +2,23 @@ import { useTranslation } from 'react-i18next';
 import { AutoComplete, Input, InputNumber, Select, Switch } from 'antd';
 import { useFormContext, useWatch } from 'react-hook-form';
 
+import { XhttpDownloadForm } from '@/lib/xray/forms/transport/XhttpDownloadForm';
+import { XmuxFields } from '@/lib/xray/forms/transport/XmuxFields';
 import { HeaderMapEditor } from '@/components/form';
-import { FormField } from '@/components/form/rhf';
-import { validateSessionIDLength, validateSessionIDTable } from '@/lib/xray/xhttp-session-id';
-import { int32RangeUpper } from '@/lib/xray/stream-wire-normalize';
-import { XHTTP_SESSION_ID_TABLES } from '@/schemas/protocols/stream/xhttp';
+import { FormField, rhfZodValidate } from '@/components/form/rhf';
+import {
+  validateSessionIDLength,
+  validateSessionIDRoom,
+  validateSessionIDTable,
+} from '@/lib/xray/xhttp-session-id';
+import {
+  H2MaxFrameSizeSchema,
+  XHttpChunkSizeSchema,
+  isPacketUpOnlyPlacement,
+  xhttpUplinkDataPlacements,
+  xhttpUplinkMethods,
+  XHTTP_SESSION_ID_TABLES,
+} from '@/schemas/protocols/stream/xhttp';
 
 import { MODE_OPTIONS } from '../outbound-form-constants';
 
@@ -30,7 +42,8 @@ const XH = 'streamSettings.xhttpSettings';
 export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
   const { t } = useTranslation();
   const { control, getValues, setValue } = useFormContext();
-  const mode = useWatch({ control, name: `${XH}.mode` }) as string | undefined;
+  // The core reads an absent mode as auto, and most share links leave it out.
+  const mode = (useWatch({ control, name: `${XH}.mode` }) as string | undefined) || 'auto';
   const obfs = !!useWatch({ control, name: `${XH}.xPaddingObfsMode` });
   const sessionPlacement = useWatch({ control, name: `${XH}.sessionIDPlacement` }) as
     | string
@@ -40,19 +53,16 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
   const uplinkDataPlacement = useWatch({ control, name: `${XH}.uplinkDataPlacement` }) as
     | string
     | undefined;
+  const method = useWatch({ control, name: 'streamSettings.xhttpSettings.uplinkHTTPMethod' });
+  const hasDownload = !!useWatch({
+    control,
+    name: 'streamSettings.xhttpSettings.downloadSettings',
+  });
   const enableXmux = !!useWatch({ control, name: `${XH}.enableXmux` });
 
-  function onXmuxMaxConcurrencyChange(value: unknown) {
-    if (int32RangeUpper(value) <= 0) return;
-    if (int32RangeUpper(getValues(`${XH}.xmux.maxConnections`)) > 0) {
-      setValue(`${XH}.xmux.maxConnections`, 0);
-    }
-  }
-
-  function onXmuxMaxConnectionsChange(value: unknown) {
-    if (int32RangeUpper(value) <= 0) return;
-    if (int32RangeUpper(getValues(`${XH}.xmux.maxConcurrency`)) > 0) {
-      setValue(`${XH}.xmux.maxConcurrency`, '');
+  function onModeChange(next: unknown) {
+    if (next !== 'packet-up' && isPacketUpOnlyPlacement(getValues(`${XH}.uplinkDataPlacement`))) {
+      setValue(`${XH}.uplinkDataPlacement`, '');
     }
   }
 
@@ -67,8 +77,27 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
       <FormField
         label={t('pages.inbounds.info.mode')}
         name={['streamSettings', 'xhttpSettings', 'mode']}
+        transform={{ input: (value) => value || 'auto' }}
+        onAfterChange={onModeChange}
       >
-        <Select options={MODE_OPTIONS} />
+        <Select
+          options={MODE_OPTIONS.map((option) => ({
+            ...option,
+            disabled:
+              (option.value === 'stream-one' && hasDownload) ||
+              !!xhttpUplinkMethods(option.value).find((option) => option.value === method)
+                ?.disabled,
+          }))}
+        />
+      </FormField>
+      <FormField
+        label={t('pages.inbounds.form.h2MaxFrameSize')}
+        name={['streamSettings', 'xhttpSettings', 'h2Params', 'MaxReadFrameSize']}
+        tooltip={t('pages.xray.outboundForm.h2MaxFrameSizeHelp')}
+        rules={{ validate: rhfZodValidate(H2MaxFrameSizeSchema) }}
+      >
+        {/* No min, max or precision: they rewrite a stored value on blur, and the rule must refuse it. */}
+        <InputNumber placeholder="16384 (default)" style={{ width: '50%' }} />
       </FormField>
       <FormField
         label={t('pages.inbounds.form.paddingBytes')}
@@ -141,16 +170,9 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
         label={t('pages.inbounds.form.uplinkHttpMethod')}
         name={['streamSettings', 'xhttpSettings', 'uplinkHTTPMethod']}
       >
-        <Select
-          placeholder="Default (POST)"
-          options={[
-            { value: '', label: 'Default (POST)' },
-            { value: 'POST', label: 'POST' },
-            { value: 'PUT', label: 'PUT' },
-            { value: 'GET', label: 'GET (packet-up only)', disabled: mode !== 'packet-up' },
-          ]}
-        />
+        <Select placeholder="Default (POST)" options={xhttpUplinkMethods(mode)} />
       </FormField>
+      <XhttpDownloadForm mode={mode} />
 
       {/* Session + sequence + uplinkData placements:
           three orthogonal slots Xray uses to thread
@@ -197,7 +219,12 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
           label={t('pages.inbounds.form.sessionIDLength')}
           tooltip={t('pages.inbounds.form.sessionIDLengthHint')}
           name={['streamSettings', 'xhttpSettings', 'sessionIDLength']}
-          rules={{ validate: antdValidatorToRhf(validateSessionIDLength) }}
+          rules={{
+            validate: {
+              format: antdValidatorToRhf(validateSessionIDLength),
+              room: (length) => validateSessionIDRoom(table, length) ?? true,
+            },
+          }}
         >
           <Input placeholder="8-16" />
         </FormField>
@@ -245,15 +272,7 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
             label={t('pages.inbounds.form.uplinkDataPlacement')}
             name={['streamSettings', 'xhttpSettings', 'uplinkDataPlacement']}
           >
-            <Select
-              options={[
-                { value: '', label: 'Default (auto)' },
-                { value: 'auto', label: 'auto' },
-                { value: 'body', label: 'body' },
-                { value: 'header', label: 'header' },
-                { value: 'cookie', label: 'cookie' },
-              ]}
-            />
+            <Select options={xhttpUplinkDataPlacements(mode)} />
           </FormField>
           {uplinkDataPlacement && uplinkDataPlacement !== 'body' && (
             <>
@@ -266,14 +285,15 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
               <FormField
                 label={t('pages.xray.outboundForm.uplinkChunkSize')}
                 name={['streamSettings', 'xhttpSettings', 'uplinkChunkSize']}
+                rules={{ validate: rhfZodValidate(XHttpChunkSizeSchema) }}
               >
-                <InputNumber min={0} placeholder="0 (unlimited)" style={{ width: '100%' }} />
+                <Input placeholder="512-1024" />
               </FormField>
             </>
           )}
         </>
       )}
-      {(mode === 'stream-up' || mode === 'stream-one') && (
+      {(mode === 'auto' || mode === 'stream-up' || mode === 'stream-one') && (
         <FormField
           label={t('pages.xray.outboundForm.noGrpcHeader')}
           name={['streamSettings', 'xhttpSettings', 'noGRPCHeader']}
@@ -296,48 +316,7 @@ export default function XhttpForm({ onXmuxToggle }: XhttpFormProps) {
       >
         <Switch />
       </FormField>
-      {enableXmux && (
-        <>
-          <FormField
-            label={t('pages.xray.outboundForm.maxConcurrency')}
-            name={['streamSettings', 'xhttpSettings', 'xmux', 'maxConcurrency']}
-            onAfterChange={onXmuxMaxConcurrencyChange}
-          >
-            <Input placeholder="16-32" />
-          </FormField>
-          <FormField
-            label={t('pages.xray.outboundForm.maxConnections')}
-            name={['streamSettings', 'xhttpSettings', 'xmux', 'maxConnections']}
-            onAfterChange={onXmuxMaxConnectionsChange}
-          >
-            <Input placeholder="0" />
-          </FormField>
-          <FormField
-            label={t('pages.xray.outboundForm.maxReuseTimes')}
-            name={['streamSettings', 'xhttpSettings', 'xmux', 'cMaxReuseTimes']}
-          >
-            <Input />
-          </FormField>
-          <FormField
-            label={t('pages.xray.outboundForm.maxRequestTimes')}
-            name={['streamSettings', 'xhttpSettings', 'xmux', 'hMaxRequestTimes']}
-          >
-            <Input placeholder="600-900" />
-          </FormField>
-          <FormField
-            label={t('pages.xray.outboundForm.maxReusableSecs')}
-            name={['streamSettings', 'xhttpSettings', 'xmux', 'hMaxReusableSecs']}
-          >
-            <Input placeholder="1800-3000" />
-          </FormField>
-          <FormField
-            label={t('pages.xray.outboundForm.keepAlivePeriod')}
-            name={['streamSettings', 'xhttpSettings', 'xmux', 'hKeepAlivePeriod']}
-          >
-            <InputNumber min={0} style={{ width: '100%' }} />
-          </FormField>
-        </>
-      )}
+      {enableXmux && <XmuxFields base={`${XH}.xmux`} />}
     </>
   );
 }

@@ -5,15 +5,17 @@ import {
   DesktopOutlined,
   DashboardOutlined,
   SafetyOutlined,
+  TeamOutlined,
 } from '@ant-design/icons';
 import type { AllSetting } from '@/models/setting';
+import { ClientTrafficRule } from './ClientTrafficRule';
 import { NotificationLayout } from './NotificationLayout';
 import { NotificationGroup } from './NotificationGroup';
 import type { NotificationGroupConfig } from './types';
 
 const GROUPS: NotificationGroupConfig[] = [
   {
-    icon: <CloudServerOutlined />,
+    icon: <CloudServerOutlined aria-hidden />,
     title: 'eventGroupOutbound',
     events: [
       { key: 'outbound.down', label: 'eventOutboundDown', settingKey: '' },
@@ -21,12 +23,12 @@ const GROUPS: NotificationGroupConfig[] = [
     ],
   },
   {
-    icon: <ThunderboltOutlined />,
+    icon: <ThunderboltOutlined aria-hidden />,
     title: 'eventGroupXray',
     events: [{ key: 'xray.crash', label: 'eventXrayCrash', settingKey: '' }],
   },
   {
-    icon: <DesktopOutlined />,
+    icon: <DesktopOutlined aria-hidden />,
     title: 'eventGroupNode',
     events: [
       { key: 'node.down', label: 'eventNodeDown', settingKey: '' },
@@ -34,7 +36,24 @@ const GROUPS: NotificationGroupConfig[] = [
     ],
   },
   {
-    icon: <DashboardOutlined />,
+    icon: <TeamOutlined aria-hidden />,
+    title: 'eventGroupClient',
+    events: [
+      {
+        key: 'client.traffic.high',
+        label: 'eventClientTrafficHigh',
+        settingKey: '',
+        rule: (props) => <ClientTrafficRule {...props} />,
+      },
+      {
+        key: 'sub.leak.detected',
+        label: 'eventSubLeakDetected',
+        settingKey: '',
+      },
+    ],
+  },
+  {
+    icon: <DashboardOutlined aria-hidden />,
     title: 'eventGroupSystem',
     events: [
       {
@@ -72,7 +91,7 @@ const GROUPS: NotificationGroupConfig[] = [
     ],
   },
   {
-    icon: <SafetyOutlined />,
+    icon: <SafetyOutlined aria-hidden />,
     title: 'eventGroupSecurity',
     events: [{ key: 'login.attempt', label: 'eventLoginAttempt', settingKey: '' }],
   },

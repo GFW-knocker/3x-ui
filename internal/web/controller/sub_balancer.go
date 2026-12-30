@@ -69,6 +69,13 @@ func parseSubBalancerForm(c *gin.Context) (*model.SubBalancer, *bool, error) {
 		}
 		balancer.MemberWeights = weights
 	}
+	if raw, ok := c.GetPostForm("observatory"); ok && strings.TrimSpace(raw) != "" {
+		observatory := &model.SubBalancerObservatory{}
+		if err := json.Unmarshal([]byte(raw), observatory); err != nil {
+			return nil, nil, fmt.Errorf("invalid observatory %q: %w", raw, err)
+		}
+		balancer.Observatory = observatory
+	}
 	return balancer, enabled, nil
 }
 
@@ -81,10 +88,13 @@ func (a *SubBalancerController) parseID(c *gin.Context) (int, error) {
 }
 
 func (a *SubBalancerController) list(c *gin.Context) {
-	balancers, err := a.SubBalancerService.List()
+	balancers, err := a.SubBalancerService.ListWithProblems()
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "pages.settings.subBalancers.toasts.list"), err)
 		return
+	}
+	for _, balancer := range balancers {
+		service.LogSubBalancerProblems(&balancer.SubBalancer, balancer.Problems)
 	}
 	jsonObj(c, balancers, nil)
 }

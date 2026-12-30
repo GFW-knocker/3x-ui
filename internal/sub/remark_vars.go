@@ -303,24 +303,27 @@ func clientStatus(st xray.ClientTraffic) string {
 	return "active"
 }
 
-// daysLeftLabel is the whole-days form of remainingTimeLabel: "∞" for unlimited,
-// "0" once past expiry.
+// daysLeftLabel is the whole-days form of remainingTimeLabel, rounded up like
+// the panel's daysUntil so a fresh 30-day client reads 30, not 29: "∞" unlimited, "0" expired.
 func daysLeftLabel(expiryMs int64) string {
+	return daysLeftLabelAt(expiryMs, time.Now().Unix())
+}
+
+func daysLeftLabelAt(expiryMs, now int64) string {
 	if expiryMs == 0 {
 		return unlimitedMark
 	}
 	exp := expiryMs / 1000
 	var secs int64
 	if exp > 0 {
-		secs = exp - time.Now().Unix()
+		secs = exp - now
 	} else {
 		secs = -exp // delayed-start: value is the duration itself
 	}
-	days := secs / 86400
-	if days < 0 {
+	if secs <= 0 {
 		return "0"
 	}
-	return strconv.FormatInt(days, 10)
+	return strconv.FormatInt((secs+86399)/86400, 10)
 }
 
 // expireDateLabel renders a fixed expiry as YYYY-MM-DD (local time). Unlimited
@@ -423,6 +426,13 @@ func gregorianToJalali(gy, gm, gd int) (jy, jm, jd int) {
 	refJDN := 2460311
 	days := int64(jdn - refJDN)
 	jy, jm, jd = 1402, 10, 11
+	// Leap years follow y % 33, so whole 33-year blocks are skipped: a node-reported expiry
+	// can lie hundreds of millions of years away, and the walk below goes month by month.
+	const jalaliCycleDays = 33*365 + 8
+	if cycles := days / jalaliCycleDays; cycles != 0 {
+		jy += int(cycles) * 33
+		days -= cycles * jalaliCycleDays
+	}
 
 	// Walk forward
 	for days > 0 {

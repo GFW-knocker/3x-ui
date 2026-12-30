@@ -68,13 +68,7 @@ func SocksInboundSettings(emails []string, password string) ([]byte, error) {
 func (r SocksRelay) RelayTCP(conn *gonet.TCPConn, email string, dest netip.AddrPort) {
 	defer conn.Close()
 
-	auth := &proxy.Auth{User: email, Password: r.Password}
-	dialer, err := proxy.SOCKS5("tcp", r.Addr, auth, proxy.Direct)
-	if err != nil {
-		logger.Warningf("amneziawgnet: RelayTCP: build SOCKS5 dialer: %v", err)
-		return
-	}
-	upstream, err := dialer.Dial("tcp", dest.String())
+	upstream, err := r.dialUpstream(email, dest)
 	if err != nil {
 		logger.Warningf("amneziawgnet: RelayTCP: SOCKS5 CONNECT to %s as %q: %v", dest, email, err)
 		return
@@ -82,6 +76,61 @@ func (r SocksRelay) RelayTCP(conn *gonet.TCPConn, email string, dest netip.AddrP
 	defer upstream.Close()
 
 	pipeBothWays(conn, upstream)
+}
+
+// dialUpstream bounds the bridge connect and SOCKS5 handshake so a silent core cannot pin the relay.
+// It returns the raw *net.TCPConn with no deadline left: pipeBothWays needs its CloseWrite.
+func (r SocksRelay) dialUpstream(email string, dest netip.AddrPort) (net.Conn, error) {
+	bridge := net.Dialer{Timeout: socks5ConnectTimeout}
+	conn, err := bridge.DialContext(context.Background(), "tcp", r.Addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(socks5ConnectTimeout)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	auth := &proxy.Auth{User: email, Password: r.Password}
+	dialer, err := proxy.SOCKS5("tcp", r.Addr, auth, dialedConn{conn})
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("build SOCKS5 dialer: %w", err)
+	}
+	upstream, err := dialer.Dial("tcp", dest.String())
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := upstream.SetDeadline(time.Time{}); err != nil {
+		upstream.Close()
+		return nil, err
+	}
+	return upstream, nil
+}
+
+// dialedConn hands proxy.SOCKS5 a connection already made under the bound.
+type dialedConn struct{ conn net.Conn }
+
+func (d dialedConn) Dial(string, string) (net.Conn, error) { return d.conn, nil }
+
+var socks5ConnectTimeout = 10 * time.Second
+
+// relayBuffers recycles copy buffers: a fresh 32 KiB pair per relayed connection made a
+// burst of short connections through AmneziaWG allocate and sweep gigabytes.
+var relayBuffers = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
+
+// Wrappers hide ReadFrom/WriteTo, through which *net.TCPConn would copy with a buffer of its own.
+type (
+	relayWriter struct{ io.Writer }
+	relayReader struct{ io.Reader }
+)
+
+// copyPooled copies src into dst with a pooled buffer.
+func copyPooled(dst io.Writer, src io.Reader) error {
+	buf := relayBuffers.Get().(*[]byte)
+	defer relayBuffers.Put(buf)
+	_, err := io.CopyBuffer(relayWriter{dst}, relayReader{src}, *buf)
+	return err
 }
 
 // halfCloseIdle bounds how long the surviving direction of a half-closed pair
@@ -111,8 +160,8 @@ func (r *guardedReader) arm() {
 	_ = r.conn.SetReadDeadline(time.Now().Add(halfCloseIdle))
 }
 
-// pipeBothWays copies a and b into each other until BOTH directions end,
-// half-closing each far side in turn so a half-closed peer still gets its reply.
+// pipeBothWays preserves clean half-close replies and closes both endpoints
+// immediately on a hard copy error to unblock outstanding reads and writes.
 func pipeBothWays(a, b net.Conn) {
 	ga, gb := &guardedReader{conn: a}, &guardedReader{conn: b}
 	var wg sync.WaitGroup
@@ -121,9 +170,17 @@ func pipeBothWays(a, b net.Conn) {
 	// copy just signalled EOF to.
 	pipe := func(dst, src *guardedReader) {
 		defer wg.Done()
-		_, _ = io.Copy(dst.conn, src)
+		if err := copyPooled(dst.conn, src); err != nil {
+			_ = a.Close()
+			_ = b.Close()
+			return
+		}
 		if cw, ok := dst.conn.(closeWriter); ok {
-			_ = cw.CloseWrite()
+			if err := cw.CloseWrite(); err != nil {
+				_ = a.Close()
+				_ = b.Close()
+				return
+			}
 		} else {
 			_ = dst.conn.Close()
 		}
@@ -385,12 +442,14 @@ type UDPRelay struct {
 	// Keyed by the comparable netip.AddrPort, like udpForwardListener's own
 	// session map: src.String() would allocate on every relayed datagram.
 	mu       sync.Mutex
+	closed   bool
 	sessions map[netip.AddrPort]*socks5UDPSession
+	slots    *peerSlots
 }
 
 // NewUDPRelay creates a UDPRelay for one embedded AmneziaWG Device's stack.
 func NewUDPRelay(relay SocksRelay, gstack *stack.Stack) *UDPRelay {
-	return &UDPRelay{relay: relay, gstack: gstack, sessions: map[netip.AddrPort]*socks5UDPSession{}}
+	return &UDPRelay{relay: relay, gstack: gstack, sessions: map[netip.AddrPort]*socks5UDPSession{}, slots: newPeerSlots(maxUDPSessionsPerPeer)}
 }
 
 // Handle relays one packet from src (the peer's tunnel-internal source) to
@@ -400,27 +459,45 @@ func NewUDPRelay(relay SocksRelay, gstack *stack.Stack) *UDPRelay {
 // reusing it for subsequent packets from the same src.
 func (u *UDPRelay) Handle(src, dst netip.AddrPort, email string, payload []byte) {
 	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
 	sess, ok := u.sessions[src]
 	u.mu.Unlock()
 
 	if !ok {
+		if !u.slots.acquire(email) {
+			return
+		}
 		fresh, err := newSocks5UDPSession(u.relay.Addr, email, u.relay.Password)
 		if err != nil {
+			u.slots.release(email)
 			logger.Warningf("amneziawgnet: UDPRelay: SOCKS5 associate for %q: %v", email, err)
 			return
 		}
 		u.mu.Lock()
+		if u.closed {
+			u.mu.Unlock()
+			fresh.Close()
+			u.slots.release(email)
+			return
+		}
 		// Associating happens off-lock, so a concurrent Handle for the same src
 		// may already have published one; keep it, so the key has a single pump.
 		if existing, dup := u.sessions[src]; dup {
 			u.mu.Unlock()
 			fresh.Close()
+			u.slots.release(email)
 			sess = existing
 		} else {
 			u.sessions[src] = fresh
 			u.mu.Unlock()
 			sess = fresh
-			go u.pump(src, fresh)
+			go func() {
+				defer u.slots.release(email)
+				u.pump(src, fresh)
+			}()
 		}
 	}
 	if err := sess.sendTo(dst, payload); err != nil {
@@ -455,11 +532,25 @@ func (u *UDPRelay) pump(src netip.AddrPort, sess *socks5UDPSession) {
 	}
 }
 
+// CloseSessions tears down the sessions whose tunnel-internal source address
+// matches; pump retires each one's goroutine on the resulting read error.
+func (u *UDPRelay) CloseSessions(match func(netip.Addr) bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for k, s := range u.sessions {
+		if match(k.Addr()) {
+			s.Close()
+			delete(u.sessions, k)
+		}
+	}
+}
+
 // Close tears down every open session. Call when the owning Device is
 // closed.
 func (u *UDPRelay) Close() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.closed = true
 	for k, s := range u.sessions {
 		s.Close()
 		delete(u.sessions, k)

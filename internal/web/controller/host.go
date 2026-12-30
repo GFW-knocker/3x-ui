@@ -3,8 +3,10 @@ package controller
 import (
 	"strconv"
 
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/wirecodec/nodepb"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/entity"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/middleware"
+	"github.com/GFW-knocker/3x-ui/v3/internal/web/runtime"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/service"
 
 	"github.com/gin-gonic/gin"
@@ -22,6 +24,7 @@ func NewHostController(g *gin.RouterGroup) *HostController {
 
 func (a *HostController) initRouter(g *gin.RouterGroup) {
 	g.GET("/list", a.list)
+	g.GET("/raw", a.raw)
 	g.GET("/get/:groupId", a.get)
 	g.GET("/byInbound/:inboundId", a.byInbound)
 	g.GET("/tags", a.tags)
@@ -38,6 +41,23 @@ func (a *HostController) initRouter(g *gin.RouterGroup) {
 
 func (a *HostController) list(c *gin.Context) {
 	hosts, err := a.hostService.GetHosts()
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.hosts.toasts.list"), err)
+		return
+	}
+	writeNodeObj(c, hosts, nil, func() *nodepb.Envelope {
+		return &nodepb.Envelope{
+			Obj: &nodepb.Envelope_HostGroups{
+				HostGroups: runtime.HostGroupListToProto(hosts),
+			},
+		}
+	})
+}
+
+// raw lists every host row with its numeric id for id-based pickers such as
+// the per-client host rule override.
+func (a *HostController) raw(c *gin.Context) {
+	hosts, err := a.hostService.GetRawHosts()
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "pages.hosts.toasts.list"), err)
 		return

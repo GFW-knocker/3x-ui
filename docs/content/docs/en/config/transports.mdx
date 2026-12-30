@@ -1,6 +1,6 @@
 ---
 title: Transports & Security
-description: Every transport 3x-ui exposes — TCP, mKCP, WebSocket, gRPC, HTTPUpgrade, XHTTP, Hysteria — with their settings, plus FinalMask obfuscation, sockopt, TLS/REALITY, XTLS-Vision, and VLESS encryption.
+description: Every transport 3x-ui exposes — TCP, mKCP, WebSocket, gRPC, HTTPUpgrade, XHTTP, Hysteria, XDRIVE — with their settings, plus FinalMask obfuscation, sockopt, TLS/REALITY, XTLS-Vision, and VLESS encryption.
 icon: Network
 ---
 
@@ -23,6 +23,7 @@ network writes its own settings key on the wire (`tcpSettings`, `kcpSettings`, �
 | **HTTPUpgrade** | `httpupgradeSettings` | CDN-friendly HTTP/1.1 `Upgrade`; lighter than full WebSocket.          |
 | **XHTTP**       | `xhttpSettings`       | Modern stream-multiplexed HTTP transport; CDN-friendly and REALITY-capable. |
 | **Hysteria**    | `hysteriaSettings`    | QUIC-based transport — only for the **Hysteria2** protocol.            |
+| **XDRIVE**      | `xdriveSettings`      | Tunnels the stream through files in shared cloud storage (Google Drive, S3, a local folder or any HTTP storage API). |
 
 <Callout type="info">
   **WireGuard** and **Tunnel** (dokodemo-door) inbounds expose no transport
@@ -43,8 +44,8 @@ network writes its own settings key on the wire (`tcpSettings`, `kcpSettings`, �
 
 | Field              | Default     | Meaning                                                          |
 | ------------------ | ----------- | ---------------------------------------------------------------- |
-| `mtu`              | `1350`      | Maximum transmission unit, in bytes (576–1460).                  |
-| `tti`              | `20`        | Transmission time interval, in ms (10–100). Lower = more responsive, more overhead. |
+| `mtu`              | `1350`      | Maximum transmission unit, in bytes (21–8192; keep it at 4000 or less behind a FinalMask UDP mask). |
+| `tti`              | `20`        | Transmission time interval, in ms (10–1000). Lower = more responsive, more overhead. |
 | `uplinkCapacity`   | `5`         | Upload bandwidth budget, in **MB/s**.                            |
 | `downlinkCapacity` | `20`        | Download bandwidth budget, in **MB/s**.                          |
 | `cwndMultiplier`   | `1`         | Congestion-window multiplier; raise to push harder on good links. |
@@ -105,6 +106,12 @@ Session-ID fields (`sessionIDPlacement`, `sessionIDKey`, `sessionIDTable`,
 `sessionIDLength`) and the `scMin/MaxEachPostBytes` knobs are advanced; leave them
 empty unless you're matching a specific upstream.
 
+Enable **Use separate download** to send the client's download requests to a
+second endpoint. Enter its address and port, then set the HTTP host, path, and
+security settings to match that endpoint. Both routes must reach the same XHTTP
+listener. On an inbound, the panel includes these settings in client subscriptions.
+The switch is available in `auto`, `packet-up`, and `stream-up` modes.
+
 ### Hysteria — `hysteriaSettings`
 
 Only valid when the protocol is **Hysteria2**.
@@ -116,6 +123,33 @@ Only valid when the protocol is **Hysteria2**.
 | `udpIdleTimeout` | `60`    | Seconds (2–600) before idle UDP sessions are dropped.                   |
 | `masquerade`     | —       | Disguise as an HTTP/3 server: `type` `proxy`/`file`/`string` with `url`/`dir`/`content`, plus `headers` and `statusCode`. |
 
+### XDRIVE — `xdriveSettings`
+
+XDRIVE carries the stream as files in a folder both ends can reach: the server polls
+that folder instead of accepting connections on its port. Both sides must use the
+**same** service, folder and secrets, so the JSON subscription ships them to every
+client; XDRIVE inbounds get no share link or Clash entry.
+
+Since Xray 26.10.17 XDRIVE carries only **VLESS** inside **VLESS encryption**, with
+no flow: an inbound needs a `decryption` value, an outbound its `encryption`. The
+panel offers XDRIVE only for VLESS, refuses to save an inbound without
+`decryption`, and leaves one stored before the upgrade out of the running config.
+
+| Field          | Default        | Meaning                                                                 |
+| -------------- | -------------- | ----------------------------------------------------------------------- |
+| `service`      | `google-drive` | `google-drive`, `local` (a folder on disk) `template` (any HTTP storage API) or `s3` (S3-compatible storage). The old `Google Drive` spelling is still read. |
+| `remoteFolder` | —              | Folder that holds the session files.                                    |
+| `secrets`      | —              | Google Drive: ClientID, ClientSecret, RefreshToken — exactly three, in that order. Template: values read as `{secret0}`, `{secret1}`, …. S3: AccessKeyID, SecretAccessKey and an optional SessionToken. |
+| `template`     | —              | Template service only: the storage API's `auth`, `put`, `get`, `list` and `delete` operations. |
+| `s3`           | —              | S3 service only: `endpoint` (an http(s) URL), `region`, `bucket` and `pathStyle` (default `true`; `false` puts the bucket in the host name). `remoteFolder` is the object prefix. |
+| tuning         | core defaults  | `segmentBytes` (512 KiB), `flushIntervalMs` (20), `pollIntervalMs`/`maxPollIntervalMs` (50/500), `eagerWindowMs` (2000), `holeTimeoutMs` (30000), `sessionTtlSeconds` (300), `concurrency` (8). Google Drive defaults to `flushIntervalMs` 10, `maxPollIntervalMs` 200 and `concurrency` 64 (xray-core 26.11.9). |
+
+The optional **Front address/port** (the stream-level `address`/`port`) is a domain
+front the storage API is dialed through; TLS still names the API host. XDRIVE has
+no TLS/REALITY layer of its own — its traffic is the storage API's HTTPS. On an
+outbound, **TLS** security shapes that HTTPS connection: its SNI, uTLS fingerprint
+and ALPN are what the storage API sees.
+
 ## FinalMask — late-layer obfuscation
 
 **FinalMask** wraps traffic **after** the transport and security layers, so it can
@@ -123,14 +157,62 @@ disguise transports that don't carry TLS (like mKCP) or add a second skin on top
 TLS. Masks are configured per direction:
 
 - **TCP masks** — `fragment`, `sudoku`, `header-custom`, `xmc` (disguises the
-  stream as Minecraft protocol traffic; requires a password, with optional
-  hostname and player usernames).
+  stream as a Minecraft login; see below), `proxy-protocol`, plus the inbound-only
+  `filter`.
 - **UDP masks** — `salamander`, `mkcp-legacy`, `header-custom`, `xdns`, `xicmp`,
-  `noise`, `sudoku`, `realm`. (`mkcp-legacy` reproduces the old mKCP header
-  obfuscation.)
-- **QUIC params** — congestion control (`reno`, `bbr`, `brutal`, `force-brutal`),
-  Brutal up/down rates, `udpHop` (rotate the QUIC port across a range to dodge
-  port blocking), and receive-window tuning.
+  `noise`, `sudoku`, `realm`, plus the client-only `udphop` and `turn` and the
+  inbound-only `filter`. (`mkcp-legacy`
+  reproduces the old mKCP header obfuscation; `udphop` rotates the remote port —
+  and optionally the remote IP — on an interval or per connection to dodge port
+  blocking.)
+- **QUIC params** — congestion control (`reno`, `bbr`, `brutal`, `force-brutal`, or
+  Auto: Hysteria negotiates the rate and everything else runs BBR), Brutal up/down
+  rates, and receive-window tuning. On an inbound, **UDP Hop** sets
+  the port range advertised to clients (the share link's `mport` and the JSON
+  subscription's `udphop` mask); the server still listens on its own port. Since
+  Xray 26.9.9 a client hops only through the `udphop` mask, so the panel converts
+  an older client `quicParams.udpHop` to it. `brutal` is for Hysteria only: Xray
+  26.12.22 refuses it on XHTTP, where the panel turns a stored one into `bbr`.
+  Brutal rates belong to the side they are set on: an inbound's **Brutal Up** is what
+  the server sends, so its clients' download, and clients get the two rates swapped.
+
+`filter` (Xray 26.10.21) drops an inbound's connections by source IP:
+`allowedSourceIPs` admits only the listed sources, `blockedSourceIPs` drops its
+sources, and a blocked match wins. Both take CIDRs or `geoip:` entries. Share links
+and JSON subscriptions leave it out, since it only acts on the listener.
+
+`xmc` needs a password and at least one signed player profile, the same on both ends.
+Since Xray 26.12.22 a **Yggdrasil** API can replace both: players log in to that API,
+and an inbound can limit them to an allowed list, which links leave out. The same
+version adds a custom startup padding schedule, custom channel names and a pinned
+Minecraft protocol version. It also changed the wire format, so an older client cannot
+connect to an `xmc` inbound on this version, or the other way round.
+
+An `xdns` domain can set its own `alphabet` (Xray 26.12.22): 32 different letters or
+digits that carry the data in the queried names. Both ends must use the same one.
+
+`turn` (Xray 26.12.22) sends an outbound's UDP through a TURN relay. List one or more
+`servers` with a username and password each; they are tried in order. It opens the
+socket itself, so the panel keeps it last in the list and drops a `udphop` beside it.
+A **Freedom** outbound takes it too: open its FinalMask section in the outbound form.
+
+`proxy-protocol` (Xray 26.12.22) writes a PROXY protocol header (`version` 1 or 2) on
+an outbound, and requires one on an inbound. Keep it last in the TCP list so that the
+header goes out first. An inbound's own mask expects the header from the balancer in
+front of it, so share links and JSON subscriptions leave it out; set the mask on a
+host when clients must send the header themselves.
+
+Not every network can carry every mask, so the form offers only those known to work:
+
+- **REALITY** takes the TCP masks `filter`, `proxy-protocol` and `sudoku`. The panel
+  refuses the others, because they can crash Xray under it.
+- **Hysteria** takes every UDP mask except `xdns` and `xicmp`. A
+  `hysteria2://` link and Clash can name only `salamander`; clients get the others
+  through the JSON subscription.
+- **XHTTP** uses the UDP masks and QUIC params over HTTP/3, on both sides.
+- **XDRIVE** takes `noise` as its only UDP mask, and only over HTTP/3.
+- **Shadowsocks** runs its native UDP through the UDP masks, except `noise`, `realm`,
+  `xdns` and `xicmp`.
 
 FinalMask replaces the per-transport `header`/`seed` obfuscation that older Xray
 builds exposed.
@@ -143,7 +225,7 @@ useful fields:
 | Field                 | Default | Meaning                                                          |
 | --------------------- | ------- | ---------------------------------------------------------------- |
 | `tcpFastOpen`         | `false` | Enable TCP Fast Open.                                            |
-| `tcpcongestion`       | `bbr`   | Congestion control: `bbr`, `cubic`, or `reno`.                  |
+| `tcpcongestion`       | `bbr`   | Any algorithm the kernel has, such as `bbr`, `cubic` or `reno`; empty uses the system default. |
 | `tproxy`              | `off`   | Transparent proxy mode: `off`, `redirect`, or `tproxy`.          |
 | `domainStrategy`      | `AsIs`  | How addresses resolve (`UseIP`, `ForceIPv4`, …).                 |
 | `dialerProxy`         | _(none)_| Chain this outbound's dialing through another outbound tag.      |
@@ -176,7 +258,7 @@ The `xtls-rprx-vision` flow is fast and DPI-resistant. It's available for
 
 - the transport is raw **TCP** with **TLS** or **REALITY** security (classic
   XTLS-Vision), or
-- the transport is **XHTTP** with VLESS encryption enabled (see below).
+- VLESS encryption is enabled, on any transport (see below).
 
 Set the flow on the VLESS **client**, not the inbound. With classic Vision on
 TCP, the panel can also offer a **Vision seed** once a client uses the flow.
@@ -185,14 +267,15 @@ TCP, the panel can also offer a **Vision seed** once a client uses the flow.
 
 VLESS supports post-quantum **encryption** (ML-KEM / `mlkem768x25519`), stored in
 the inbound's `decryption` (server) and clients' `encryption` (for link
-generation). When enabled, it unlocks the Vision flow over XHTTP. Generate the
+generation). When enabled, it unlocks the Vision flow on any transport. Generate the
 keys from the panel's VLESS settings.
 
 ## Shadowsocks ciphers
 
 Shadowsocks inbounds support both classic ciphers and **Shadowsocks-2022**
-(method names starting with `2022-blake3-`). Most ciphers are multi-user;
-`2022-blake3-chacha20-poly1305` is single-user.
+(method names starting with `2022-blake3-`). `2022-blake3-chacha20-poly1305` is not
+offered for inbounds: Xray-core supports it only without users, and every panel
+inbound has clients. Outbounds can still use it.
 
 <Callout type="info">
   Transports and security must match on both ends. The client's share link

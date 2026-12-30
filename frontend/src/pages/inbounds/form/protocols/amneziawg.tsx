@@ -1,37 +1,70 @@
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Form, Input, InputNumber, Space, Switch } from 'antd';
+import { useFormContext, useWatch } from 'react-hook-form';
+import { Button, Form, Input, InputNumber, Modal, Segmented, Space, Switch } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 
 import { FormField } from '@/components/form/rhf';
+import {
+  AWG_CLIENT_VERSIONS,
+  type AwgClientVersion,
+  awgClientVersion,
+  generateAwgObfuscation,
+} from '@/lib/xray/amneziawg-obfuscation';
 
 interface AmneziawgFieldsProps {
   awgPubKey: string;
   regenInboundAwg: () => void;
-  regenInboundAwgObfuscation: () => void;
+  /** The inbound is already saved, so its clients hold configs with the current parameters. */
+  editing: boolean;
 }
 
 export default function AmneziawgFields({
   awgPubKey,
   regenInboundAwg,
-  regenInboundAwgObfuscation,
+  editing,
 }: AmneziawgFieldsProps) {
   const { t } = useTranslation();
+  const uid = useId();
+  const [modal, modalContextHolder] = Modal.useModal();
+  const { setValue } = useFormContext();
+  const clientVersion = awgClientVersion(useWatch({ name: 'settings.server' }));
+  const regenerateObfuscation = (version: AwgClientVersion) => {
+    const apply = () => {
+      for (const [field, value] of Object.entries(generateAwgObfuscation(version))) {
+        setValue(`settings.server.${field}`, value);
+      }
+    };
+    if (!editing) {
+      apply();
+      return;
+    }
+    modal.confirm({
+      title: t('pages.xray.amneziawg.regenerateConfirmTitle'),
+      content: t('pages.xray.amneziawg.regenerateConfirmContent'),
+      okText: t('regenerate'),
+      okType: 'danger',
+      cancelText: t('cancel'),
+      onOk: apply,
+    });
+  };
   return (
     <>
-      <Form.Item label={t('pages.xray.amneziawg.privateKey')}>
+      {modalContextHolder}
+      <Form.Item htmlFor={`${uid}-privateKey`} label={t('pages.xray.amneziawg.privateKey')}>
         <Space.Compact block>
           <FormField name={['settings', 'server', 'privateKey']} noStyle>
-            <Input style={{ width: 'calc(100% - 32px)' }} />
+            <Input id={`${uid}-privateKey`} style={{ width: 'calc(100% - 32px)' }} />
           </FormField>
           <Button
             aria-label={t('regenerate')}
-            icon={<ReloadOutlined />}
+            icon={<ReloadOutlined aria-hidden />}
             onClick={regenInboundAwg}
           />
         </Space.Compact>
       </Form.Item>
-      <Form.Item label={t('pages.xray.amneziawg.publicKey')}>
-        <Input value={awgPubKey} disabled />
+      <Form.Item htmlFor={`${uid}-publicKey`} label={t('pages.xray.amneziawg.publicKey')}>
+        <Input id={`${uid}-publicKey`} value={awgPubKey} disabled />
       </Form.Item>
       <FormField
         name={['settings', 'server', 'subnetIp']}
@@ -61,6 +94,13 @@ export default function AmneziawgFields({
         <Input placeholder="8.8.4.4" />
       </FormField>
       <FormField
+        name={['settings', 'server', 'clientAllowedIPs']}
+        label={t('pages.inbounds.info.clientAllowedIPs')}
+        extra={t('pages.inbounds.info.clientAllowedIPsHint')}
+      >
+        <Input placeholder="0.0.0.0/0, ::/0" />
+      </FormField>
+      <FormField
         name={['settings', 'server', 'externalInterface']}
         label={t('pages.xray.amneziawg.externalInterface')}
         extra={t('pages.xray.amneziawg.externalInterfaceHint')}
@@ -88,10 +128,27 @@ export default function AmneziawgFields({
       >
         <Input placeholder="eth0" />
       </FormField>
-      <Form.Item label={t('pages.xray.amneziawg.obfuscation')}>
-        <Button icon={<ReloadOutlined />} onClick={regenInboundAwgObfuscation}>
-          {t('pages.xray.amneziawg.regenerateObfuscation')}
-        </Button>
+      <Form.Item
+        label={t('pages.xray.amneziawg.obfuscation')}
+        extra={
+          <span id={`${uid}-clientVersionHint`}>{t('pages.xray.amneziawg.clientVersionHint')}</span>
+        }
+      >
+        <Space wrap>
+          <Segmented<AwgClientVersion>
+            aria-label={t('pages.xray.amneziawg.clientVersion')}
+            aria-describedby={`${uid}-clientVersionHint`}
+            value={clientVersion}
+            onChange={regenerateObfuscation}
+            options={[...AWG_CLIENT_VERSIONS]}
+          />
+          <Button
+            icon={<ReloadOutlined aria-hidden />}
+            onClick={() => regenerateObfuscation(clientVersion)}
+          >
+            {t('pages.xray.amneziawg.regenerateObfuscation')}
+          </Button>
+        </Space>
       </Form.Item>
       <FormField name={['settings', 'server', 'jc']} label={t('pages.xray.amneziawg.jc')}>
         <InputNumber min={0} style={{ width: '100%' }} />

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Checkbox, Empty, Form, Input, Modal, Select, Tag } from 'antd';
 import { DownloadOutlined, SyncOutlined } from '@ant-design/icons';
@@ -8,6 +8,7 @@ import { activateOnKey } from '@/utils/a11y';
 import { useDatepicker } from '@/hooks/useDatepicker';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import type { AmneziaWGLogs } from '@/generated/types';
+import './log-viewer.css';
 import './XrayLogModal.css';
 import './AmneziaWGLogModal.css';
 
@@ -30,6 +31,7 @@ function shortTime(value?: number): string {
 
 export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const { datepicker } = useDatepicker();
   const { isMobile } = useMediaQuery();
   const [rows, setRows] = useState('50');
@@ -41,22 +43,23 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
   const peers = useMemo(() => logs.peers ?? [], [logs.peers]);
   const events = useMemo(() => logs.events ?? [], [logs.events]);
 
-  const runRefresh = useCallback(async () => {
+  const loadLogs = useCallback(async (): Promise<Partial<AmneziaWGLogs> | null> => {
+    const msg = await HttpUtil.post<AmneziaWGLogs>(`/panel/api/server/amneziawglogs/${rows}`, {
+      filter,
+    });
+    return msg?.success ? msg.obj || {} : null;
+  }, [rows, filter]);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
     try {
-      const msg = await HttpUtil.post<AmneziaWGLogs>(`/panel/api/server/amneziawglogs/${rows}`, {
-        filter,
-      });
-      if (msg?.success) setLogs(msg.obj || {});
+      const next = await loadLogs();
+      if (next) setLogs(next);
       await PromiseUtil.sleep(300);
     } finally {
       setLoading(false);
     }
-  }, [rows, filter]);
-
-  const refresh = useCallback(() => {
-    setLoading(true);
-    void runRefresh();
-  }, [runRefresh]);
+  }, [loadLogs]);
 
   const refreshRef = useRef(refresh);
   useEffect(() => {
@@ -73,8 +76,22 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
   }
 
   useEffect(() => {
-    if (open) void runRefresh();
-  }, [open, rows, filter, runRefresh]);
+    if (!open) return;
+    let superseded = false;
+    void (async () => {
+      try {
+        const next = await loadLogs();
+        if (superseded) return;
+        if (next) setLogs(next);
+        await PromiseUtil.sleep(300);
+      } finally {
+        if (!superseded) setLoading(false);
+      }
+    })();
+    return () => {
+      superseded = true;
+    };
+  }, [open, loadLogs]);
 
   useEffect(() => {
     if (!open || !autoUpdate) return;
@@ -100,7 +117,7 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
       footer={null}
       width={isMobile ? '100vw' : '80vw'}
       style={isMobile ? { top: 0, paddingBottom: 0, maxWidth: '100vw' } : undefined}
-      className={isMobile ? 'xraylog-modal-mobile' : undefined}
+      wrapClassName={isMobile ? 'xraylog-modal-mobile' : undefined}
       onCancel={onClose}
       title={
         <>
@@ -120,6 +137,7 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
       <Form layout="inline" className="log-toolbar">
         <Form.Item>
           <Select
+            aria-label={t('pages.index.logLines')}
             value={rows}
             size="small"
             style={{ width: 100 }}
@@ -132,8 +150,9 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
             ]}
           />
         </Form.Item>
-        <Form.Item label={t('filter')} className="filter-item">
+        <Form.Item htmlFor={`${uid}-filter`} label={t('filter')} className="filter-item">
           <Input
+            id={`${uid}-filter`}
             value={filter}
             size="small"
             onChange={(e) => setFilter(e.target.value)}
@@ -151,7 +170,7 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
           <Button
             type="primary"
             onClick={download}
-            icon={<DownloadOutlined />}
+            icon={<DownloadOutlined aria-hidden />}
             aria-label={t('download')}
           />
         </Form.Item>
@@ -206,7 +225,7 @@ export default function AmneziaWGLogModal({ open, onClose }: AmneziaWGLogModalPr
             </div>
           ))
         ) : (
-          <table className="xraylog-table">
+          <table className="xraylog-table awglog-table">
             <thead>
               <tr>
                 <th>{t('pages.index.amneziawgHandshake')}</th>

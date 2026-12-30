@@ -33,11 +33,11 @@ exports[`inbound security forms > TlsForm field structure is stable 1`] = `
   "Session Resumption",
   "Digital Certificate",
   "Master Key Log",
-  "ECH Sockopt",
   "ECH key",
   "ECH config",
   "Pinned Peer Cert SHA-256",
   "Verify Peer Cert By Name",
+  "Allow Insecure",
 ]
 `;
 
@@ -88,6 +88,7 @@ exports[`inbound transport forms > SockoptForm field structure is stable (server
   "TCP Window Clamp",
   "Proxy Protocol",
   "TCP Fast Open",
+  "Multipath TCP",
   "Penetrate",
   "V6 Only",
   "TCP Congestion",
@@ -113,9 +114,11 @@ exports[`inbound transport forms > XhttpForm field structure is stable 1`] = `
   "Path",
   "Mode",
   "Server Max Header Bytes",
+  "HTTP/2 Max Frame Size",
   "Padding Bytes",
   "Headers",
   "Uplink HTTP Method",
+  "Use separate download",
   "Padding Obfs Mode",
   "Session Placement",
   "Session ID Table",

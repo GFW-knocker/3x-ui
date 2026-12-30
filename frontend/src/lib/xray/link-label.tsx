@@ -16,6 +16,7 @@ export interface LinkParts {
 
 const PROTOCOL_LABELS: Record<string, string> = {
   vless: 'Vless',
+  mvless: 'Mvless',
   vmess: 'Vmess',
   trojan: 'Trojan',
   ss: 'Shadowsocks',
@@ -32,6 +33,7 @@ const PROTOCOL_LABELS: Record<string, string> = {
 
 const PROTOCOL_COLORS: Record<string, string> = {
   Vless: 'geekblue',
+  Mvless: 'geekblue',
   Vmess: 'blue',
   Trojan: 'volcano',
   Shadowsocks: 'purple',
@@ -65,6 +67,9 @@ function fromBase64Url(value: string): string {
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return new TextDecoder().decode(bytes);
 }
+
+// Hysteria2 lets the authority carry a hop list ("host:123,5000-6000"), which URL refuses as a port.
+const HOP_PORT_AUTHORITY = /^([a-z0-9]+:\/\/[^/?#]*:)(\d+(?:[,-]\d+)+)(?=[/?#]|$)/i;
 
 /* Pull protocol, transport, security plus the remark and port out of a share
    link. vless/trojan carry network+security as `type`/`security` query params
@@ -114,13 +119,21 @@ export function parseLinkParts(link: string): LinkParts | null {
       /* unparseable payload, fall back to protocol only */
     }
   } else {
+    let hopPorts = '';
+    let urlText = trimmed;
+    if (scheme === 'hysteria2' || scheme === 'hy2') {
+      urlText = trimmed.replace(HOP_PORT_AUTHORITY, (_, head: string, ports: string) => {
+        hopPorts = ports;
+        return head + ports.split(/[,-]/)[0];
+      });
+    }
     try {
-      const url = new URL(trimmed);
+      const url = new URL(urlText);
       network = url.searchParams.get('type') ?? '';
       security = url.searchParams.get('security') ?? '';
       /* tg://proxy links (mtproto) carry the port in a `port` query param, not
          the URL authority, so fall back to it when there is no authority port. */
-      port = url.port || (url.searchParams.get('port') ?? '');
+      port = hopPorts || url.port || (url.searchParams.get('port') ?? '');
       const hash = url.hash.replace(/^#/, '');
       try {
         remark = decodeURIComponent(hash);

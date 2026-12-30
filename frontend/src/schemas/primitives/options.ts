@@ -11,7 +11,17 @@ export const UTLS_FINGERPRINT = Object.freeze({
   UTLS_RANDOMIZED: 'randomized',
   UTLS_RONDOMIZEDNOALPN: 'randomizednoalpn',
   UTLS_UNSAFE: 'unsafe',
+  UTLS_FIREFOX_148: 'hellofirefox_148',
+  UTLS_CHROME_131: 'hellochrome_131',
+  UTLS_CHROME_133: 'hellochrome_133',
+  UTLS_CHROME_155: 'hellochrome_155',
+  UTLS_SAFARI_26_3: 'hellosafari_26_3',
 });
+
+// The core refuses to build a REALITY client without uTLS.
+export const REALITY_FINGERPRINTS = Object.values(UTLS_FINGERPRINT).filter(
+  (fingerprint) => fingerprint !== UTLS_FINGERPRINT.UTLS_UNSAFE,
+);
 
 export const ALPN_OPTION = Object.freeze({
   H3: 'h3',
@@ -72,6 +82,37 @@ export const TLS_CIPHER_OPTION = Object.freeze({
   ECDHE_RSA_AES_256_GCM: 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384',
   ECDHE_ECDSA_CHACHA20_POLY1305: 'TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
   ECDHE_RSA_CHACHA20_POLY1305: 'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256',
+});
+
+// Whole ordered client lists (PattN's presets): the order is part of the ClientHello,
+// and clients apply them only under the uTLS fingerprint "unsafe".
+export const TLS_CIPHER_PRESETS = Object.freeze({
+  'semi-python': [
+    'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384',
+    'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384',
+    'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+    'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
+    'TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
+    'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256',
+    'TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA',
+    'TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA',
+    'TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256',
+    'TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256',
+  ].join(':'),
+  'real-firefox': [
+    'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+    'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
+    'TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
+    'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256',
+    'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384',
+    'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384',
+    'TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA',
+    'TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA',
+    'TLS_RSA_WITH_AES_128_GCM_SHA256',
+    'TLS_RSA_WITH_AES_256_GCM_SHA384',
+    'TLS_RSA_WITH_AES_128_CBC_SHA',
+    'TLS_RSA_WITH_AES_256_CBC_SHA',
+  ].join(':'),
 });
 
 export const USAGE_OPTION = Object.freeze({

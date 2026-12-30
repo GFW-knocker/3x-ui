@@ -96,7 +96,7 @@ func TestGenHy_HyTCPKeepsTransportAndLanes(t *testing.T) {
 	if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
 		t.Fatal(err)
 	}
-	raw := (&SubJsonService{}).genHy(in, stream, model.Client{Auth: "secret"}, "")
+	raw := (&SubJsonService{}).genHy(NewSubService(""), in, stream, model.Client{Auth: "secret"}, "")
 	var outbound struct {
 		StreamSettings map[string]any `json:"streamSettings"`
 	}
@@ -110,7 +110,7 @@ func TestGenHy_HyTCPKeepsTransportAndLanes(t *testing.T) {
 		t.Fatalf("hytcp outbound carries hysteriaSettings, which the core refuses beside hytcp (%s)", raw)
 	}
 	hy, _ := outbound.StreamSettings["hytcpSettings"].(map[string]any)
-	want := map[string]any{"version": float64(2), "auth": "secret", "udpIdleTimeout": float64(90), "password": "lanepw", "ports": "4000-4001"}
+	want := map[string]any{"version": float64(2), "auth": "secret", "password": "lanepw", "ports": "4000-4001"}
 	for key, value := range want {
 		if hy[key] != value {
 			t.Errorf("hytcpSettings.%s = %v, want %v (%s)", key, hy[key], value, raw)

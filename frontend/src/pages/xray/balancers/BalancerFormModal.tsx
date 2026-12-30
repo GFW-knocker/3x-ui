@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
+import { outboundTagOptions } from '@/lib/xray/outbound-tag-options';
+import type { OutboundAvailability } from '@/lib/xray/outbound-availability';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Tag } from 'antd';
@@ -6,6 +8,7 @@ import { MinusOutlined, PlusOutlined } from '@ant-design/icons';
 import { Controller, FormProvider, useForm, useWatch } from 'react-hook-form';
 import type { Path } from 'react-hook-form';
 
+import { selectTagRender } from '@/components/form';
 import { InputAddon } from '@/components/ui';
 import { FormField } from '@/components/form/rhf';
 import type { XraySettingsValue } from '@/hooks/useXraySetting';
@@ -23,6 +26,7 @@ interface BalancerFormModalProps {
   open: boolean;
   balancer: BalancerFormValue | null;
   outboundTags: string[];
+  availability?: OutboundAvailability;
   balancerTags: string[];
   balancers: BalancerObject[];
   templateSettings: XraySettingsValue | null;
@@ -60,6 +64,7 @@ export default function BalancerFormModal({
   open,
   balancer,
   outboundTags,
+  availability,
   balancerTags,
   balancers,
   templateSettings,
@@ -68,6 +73,7 @@ export default function BalancerFormModal({
   onConfirm,
 }: BalancerFormModalProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const methods = useForm<BalancerFormValues>({ defaultValues: initialState(balancer) });
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const isEdit = balancer != null;
@@ -140,14 +146,12 @@ export default function BalancerFormModal({
   const fallbackOptions = useMemo(() => {
     const options: Array<{ value: string; label: ReactNode; disabled?: boolean; title?: string }> =
       [{ value: '', label: `(${t('none')})` }];
-    for (const tg of outboundTags) {
-      options.push({ value: tg, label: tg });
-    }
+    options.push(...outboundTagOptions(outboundTags, availability?.outbounds, t('disabled')));
     for (const tg of availableBalancerTags) {
       const cycle = cycleInfo[tg];
       options.push({
         value: tg,
-        disabled: !!cycle,
+        disabled: !!cycle || availability?.balancers.has(tg),
         title: cycle
           ? t('pages.xray.balancer.cycleTooltip', { path: cycle.join(' → '), start: currentTag })
           : undefined,
@@ -162,7 +166,7 @@ export default function BalancerFormModal({
       });
     }
     return options;
-  }, [outboundTags, availableBalancerTags, cycleInfo, currentTag, t]);
+  }, [outboundTags, availability, availableBalancerTags, cycleInfo, currentTag, t]);
 
   const isFallbackBalancer = useMemo(
     () => balancerTags.includes(fallbackTag),
@@ -211,7 +215,12 @@ export default function BalancerFormModal({
       onCancel={onClose}
     >
       <FormProvider {...methods}>
-        <Form colon={false} labelCol={{ md: { span: 8 } }} wrapperCol={{ md: { span: 14 } }}>
+        <Form
+          className="compact-form"
+          colon={false}
+          labelCol={{ md: { span: 8 } }}
+          wrapperCol={{ md: { span: 14 } }}
+        >
           <Controller
             control={methods.control}
             name="tag"
@@ -226,6 +235,7 @@ export default function BalancerFormModal({
               return (
                 <Form.Item
                   label={t('pages.xray.balancer.tag')}
+                  htmlFor={`${uid}-tag`}
                   required
                   validateStatus={errorMessage ? 'error' : showDuplicate ? 'warning' : ''}
                   help={
@@ -234,6 +244,7 @@ export default function BalancerFormModal({
                   hasFeedback
                 >
                   <Input
+                    id={`${uid}-tag`}
                     value={field.value}
                     onChange={(e) => field.onChange(e.target.value)}
                     onBlur={field.onBlur}
@@ -250,8 +261,11 @@ export default function BalancerFormModal({
           <FormField name="selector" label={t('pages.xray.balancer.selector')} required>
             <Select
               mode="tags"
+              tagRender={selectTagRender}
               tokenSeparators={[',']}
-              options={outboundTags.map((tg) => ({ value: tg, label: tg }))}
+              options={outboundTags
+                .filter((tg) => !availability?.outbounds.has(tg))
+                .map((tg) => ({ value: tg, label: tg }))}
             />
           </FormField>
           <FormField
@@ -319,7 +333,7 @@ export default function BalancerFormModal({
                 <Button
                   size="small"
                   type="primary"
-                  icon={<PlusOutlined />}
+                  icon={<PlusOutlined aria-hidden />}
                   aria-label={t('add')}
                   onClick={() => methods.setValue('settings.baselines', [...baselines, ''])}
                 />
@@ -345,7 +359,7 @@ export default function BalancerFormModal({
                         )
                       }
                     >
-                      <MinusOutlined />
+                      <MinusOutlined aria-hidden />
                     </InputAddon>
                   </Space.Compact>
                 ))}
@@ -354,7 +368,7 @@ export default function BalancerFormModal({
                 <Button
                   size="small"
                   type="primary"
-                  icon={<PlusOutlined />}
+                  icon={<PlusOutlined aria-hidden />}
                   aria-label={t('add')}
                   onClick={() =>
                     methods.setValue('settings.costs', [
@@ -397,7 +411,7 @@ export default function BalancerFormModal({
                         methods.setValue(
                           'settings.costs',
                           costs.map((x, i) =>
-                            i === idx ? { ...x, value: typeof v === 'number' ? v : 0 } : x,
+                            i === idx ? { ...x, value: typeof v === 'number' ? v : undefined } : x,
                           ),
                         )
                       }
@@ -411,7 +425,7 @@ export default function BalancerFormModal({
                         )
                       }
                     >
-                      <MinusOutlined />
+                      <MinusOutlined aria-hidden />
                     </InputAddon>
                   </Space.Compact>
                 ))}

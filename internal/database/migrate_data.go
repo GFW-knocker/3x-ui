@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,15 +52,34 @@ func migrationModels() []any {
 		&model.ClientHwid{},
 		&model.ClientExternalLink{},
 		&model.ClientGroup{},
+		&model.HostGroupClientGroup{},
 		&model.InboundFallback{},
 		&model.Host{},
+		&model.HostTombstone{},
 		&model.NodeClientTraffic{},
 		&model.NodeClientIp{},
 		&model.ClientGlobalTraffic{},
 		&model.NodePendingReset{},
+		&model.NodePendingClientDelete{},
+		&model.NodeClientReplica{},
+		&model.NodePendingReplicaRetirement{},
+		&model.NodeRosterRemoval{},
+		&model.NodeInboundBase{},
+		&model.NodeClientSwitch{},
+		&model.NodePendingInboundDelete{},
+		&model.NodeInboundLink{},
+		&model.NodePendingInboundReset{},
+		&model.NodePendingDepletion{},
 		&model.OutboundSubscription{},
 		&model.SubBalancer{},
 		&model.TuicTrafficReceipt{},
+		&model.XrayTrafficReceipt{},
+		&model.InboundMoveJob{},
+		&model.InboundMoveCheckpoint{},
+		&model.InboundMoveParticipant{},
+		&model.InboundMoveParticipantAction{},
+		&model.InboundMovePeer{},
+		&model.MasterRouting{},
 	}
 }
 
@@ -69,6 +89,27 @@ func migrationModels() []any {
 // so a failed migration leaves the destination data unchanged. Source data is
 // left untouched.
 func MigrateData(srcPath, dstDSN string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), MaintenanceWait)
+	defer cancel()
+	lease, err := AcquirePostgresMaintenance(ctx, dstDSN, true)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	return lease.MigrateData(srcPath, dstDSN)
+}
+
+// MigrateData copies into PostgreSQL while the destination connection holds an execution fence.
+func (l *MaintenanceLease) MigrateData(srcPath, dstDSN string) error {
+	return l.migrateData(srcPath, dstDSN, false)
+}
+
+// RestoreSQLiteData copies into a target already marked for restore recovery.
+func (l *MaintenanceLease) RestoreSQLiteData(srcPath, dstDSN string) error {
+	return l.migrateData(srcPath, dstDSN, true)
+}
+
+func (l *MaintenanceLease) migrateData(srcPath, dstDSN string, restoring bool) error {
 	if _, err := os.Stat(srcPath); err != nil {
 		return fmt.Errorf("source sqlite not found at %s: %w", srcPath, err)
 	}
@@ -76,7 +117,7 @@ func MigrateData(srcPath, dstDSN string) error {
 		return errors.New("destination DSN is required")
 	}
 
-	if err := os.MkdirAll(path.Dir(srcPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
 		return err
 	}
 
@@ -102,13 +143,35 @@ func MigrateData(srcPath, dstDSN string) error {
 	defer dstSQL.Close()
 	dstSQL.SetConnMaxLifetime(time.Hour)
 
-	log.Println("Creating destination schema...")
-	for _, m := range migrationModels() {
-		if err := dst.AutoMigrate(m); err != nil {
-			return fmt.Errorf("AutoMigrate %T: %w", m, err)
+	return l.WithPostgresWork(dst, func(conn *gorm.DB) error {
+		pending, err := PendingPostgresRestoreForSchema(conn)
+		if err != nil {
+			return err
 		}
+		if pending && !restoring {
+			return ErrPostgresRestorePending
+		}
+		if restoring && !pending {
+			return errors.New("PostgreSQL restore must be marked pending before copying data")
+		}
+		return copyMigrationData(src, conn)
+	})
+}
+
+func copyMigrationData(src, dst *gorm.DB) error {
+	log.Println("Creating destination schema...")
+	if err := WithInboundSnapshotRevisionTriggerSuspended(dst, func(tx *gorm.DB) error {
+		for _, m := range migrationModels() {
+			if err := tx.AutoMigrate(m); err != nil {
+				return fmt.Errorf("AutoMigrate %T: %w", m, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 
+	unrecorded := readUnrecordedNodeWork(src)
 	totalRows := 0
 	txErr := dst.Transaction(func(tx *gorm.DB) error {
 		// AutoMigrate re-creates the legacy client_traffics -> inbounds foreign key,
@@ -136,7 +199,13 @@ func MigrateData(srcPath, dstDSN string) error {
 			totalRows += n
 			log.Printf("  %-32s %d rows", reflect.TypeOf(m).Elem().Name(), n)
 		}
-		return nil
+		if err := unrecorded.mark(tx); err != nil {
+			return fmt.Errorf("mark unrecorded node work: %w", err)
+		}
+		if err := installAndBackfillClientInboundIncarnations(tx); err != nil {
+			return err
+		}
+		return restartInboundMoveSequence(tx)
 	})
 	if txErr != nil {
 		return txErr
@@ -153,6 +222,26 @@ func MigrateData(srcPath, dstDSN string) error {
 	return nil
 }
 
+// ALTER SEQUENCE RESTART is transactional in PostgreSQL. The copied history
+// and its epoch floor must become visible together.
+func restartInboundMoveSequence(tx *gorm.DB) error {
+	var statement string
+	if err := tx.Raw(`
+		SELECT format('ALTER SEQUENCE %s RESTART WITH %s', seq::regclass, next_epoch)
+		FROM (SELECT pg_get_serial_sequence('inbound_move_jobs', 'id') AS seq,
+		             COALESCE(MAX(id), 0) + 1 AS next_epoch FROM inbound_move_jobs) AS epoch
+		WHERE seq IS NOT NULL`).Scan(&statement).Error; err != nil {
+		return fmt.Errorf("read inbound move epoch sequence: %w", err)
+	}
+	if statement == "" {
+		return errors.New("inbound move epoch sequence is missing")
+	}
+	if err := tx.Exec(statement).Error; err != nil {
+		return fmt.Errorf("restart inbound move epoch sequence: %w", err)
+	}
+	return nil
+}
+
 // ExportPostgresToSQLite copies every row from the PostgreSQL database described
 // by srcDSN into a fresh SQLite file at dstPath. It is the reverse of
 // MigrateData and is used to hand a PostgreSQL-backed panel a portable .db file.
@@ -161,7 +250,7 @@ func ExportPostgresToSQLite(srcDSN, dstPath string) error {
 	if srcDSN == "" {
 		return errors.New("source DSN is required")
 	}
-	if err := os.MkdirAll(path.Dir(dstPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
 	// Start from an empty file so AutoMigrate creates the canonical schema.
@@ -206,7 +295,7 @@ func copyAllModels(src, dst *gorm.DB) error {
 			return fmt.Errorf("copy %T: %w", m, err)
 		}
 	}
-	return nil
+	return initializeClientInboundIncarnations(dst)
 }
 
 func copyTable(src, dst *gorm.DB, mdl any) (int, error) {
@@ -220,6 +309,21 @@ func copyTable(src, dst *gorm.DB, mdl any) (int, error) {
 	}
 	order := strings.Join(stmt.Schema.PrimaryFieldDBNames, ", ")
 	table := stmt.Schema.Table
+	switch mdl.(type) {
+	case *model.NodePendingClientDelete, *model.NodeClientReplica, *model.NodePendingReplicaRetirement,
+		*model.NodePendingDepletion, *model.InboundMoveJob, *model.InboundMoveCheckpoint,
+		*model.InboundMoveParticipant, *model.InboundMoveParticipantAction, *model.InboundMovePeer,
+		*model.NodeRosterRemoval, *model.NodePendingInboundDelete, *model.NodeInboundLink, *model.NodePendingInboundReset,
+		*model.NodeInboundBase, *model.NodeClientSwitch:
+		// Older backups can predate these tables; the destination starts empty.
+		tables, err := src.Migrator().GetTables()
+		if err != nil {
+			return 0, err
+		}
+		if !slices.Contains(tables, table) {
+			return 0, nil
+		}
+	}
 	columns := stmt.Schema.DBNames
 
 	ctx := context.Background()
@@ -287,33 +391,67 @@ func resetPostgresSequences(dst *gorm.DB) error {
 	return resyncPostgresSequences(dst, migrationModels())
 }
 
-// resyncPostgresSequences sets each model's id sequence to MAX(id); idempotent. Id-less
-// composite-PK tables are skipped — Postgres rejects MAX(id) at parse time and logs it (#5665).
+// resyncPostgresSequences advances each model's id sequence up to MAX(id) without
+// rewinding past deleted rows, bumping unused sequences on empty tables (#5665),
+// or mistaking privilege-denied / recovery NULLs for uninitialized sequences.
 func resyncPostgresSequences(db *gorm.DB, models []any) error {
 	for _, m := range models {
+		// The ownership sequence is repaired transactionally by migration.
+		// A best-effort reset must not rewind it during startup or after copy.
+		if _, ok := m.(*model.InboundMoveJob); ok {
+			continue
+		}
 		t, ok := tableWithIdColumn(db, m)
 		if !ok {
 			continue
 		}
 		// t comes from the trusted model set parsed by GORM, not user input, so
 		// interpolating it as an identifier is safe. We ignore errors per-table.
+		// Match pg_catalog.pg_sequences' privilege gate (SELECT or USAGE) inside
+		// CASE so pg_sequence_last_value is never invoked without read privilege
+		// and an unreadable sequence is skipped instead of treated as unused.
 		_ = db.Exec(
-			`SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE((SELECT MAX(id) FROM "`+t+`"), 1), true)
-			 WHERE pg_get_serial_sequence(?, 'id') IS NOT NULL`,
-			t, t,
+			`WITH seq AS (
+				SELECT pg_get_serial_sequence(?, 'id')::regclass AS name
+			),
+			state AS (
+				SELECT seq.name,
+				       (SELECT MAX(id)::bigint FROM "`+t+`") AS max_id,
+				       has_sequence_privilege(seq.name, 'SELECT, USAGE') AS can_read,
+				       CASE
+				           WHEN has_sequence_privilege(seq.name, 'SELECT, USAGE')
+				           THEN pg_sequence_last_value(seq.name)
+				           ELSE NULL::bigint
+				       END AS last_val
+				FROM seq
+				WHERE seq.name IS NOT NULL
+				  AND NOT pg_is_in_recovery()
+				  AND has_sequence_privilege(seq.name, 'UPDATE')
+			)
+			SELECT setval(name, max_id, true)
+			FROM state
+			WHERE can_read
+			  AND max_id IS NOT NULL
+			  AND max_id >= 1
+			  AND (last_val IS NULL OR max_id > last_val)`,
+			t,
 		).Error
 	}
 	return nil
 }
 
-// tableWithIdColumn resolves a model's table name and reports whether its GORM
-// schema maps an "id" database column.
+// tableWithIdColumn resolves a model's table name when its GORM schema maps an
+// auto-increment "id" column, skipping composite, text, and fixed primary keys.
 func tableWithIdColumn(db *gorm.DB, m any) (string, bool) {
 	stmt := &gorm.Statement{DB: db}
 	if err := stmt.Parse(m); err != nil {
 		return "", false
 	}
-	if stmt.Schema == nil || stmt.Schema.LookUpField("id") == nil {
+	if stmt.Schema == nil {
+		return "", false
+	}
+	field := stmt.Schema.LookUpField("id")
+	if field == nil || !field.AutoIncrement {
 		return "", false
 	}
 	return stmt.Table, true
@@ -322,8 +460,8 @@ func tableWithIdColumn(db *gorm.DB, m any) (string, bool) {
 // PrepareSQLiteForMigration rejects SQLite files that are not a panel database
 // before the caller causes any downtime, then AutoMigrates the panel schema
 // onto the file so backups from older versions gain the newer tables and
-// columns the row copy reads. Data-level upgrades are not needed here: they
-// run dialect-agnostically on the destination via InitDB after the import.
+// columns the row copy reads. Other data-level upgrades are not needed here:
+// they run dialect-agnostically on the destination via InitDB after the import.
 func PrepareSQLiteForMigration(dbPath string) error {
 	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=10000"), &gorm.Config{Logger: logger.Discard})
 	if err != nil {
@@ -336,14 +474,23 @@ func PrepareSQLiteForMigration(dbPath string) error {
 	defer sqlDB.Close()
 
 	for _, table := range []string{"users", "settings", "inbounds"} {
-		if !sqliteTableExists(sqlDB, table) {
+		exists, err := sqliteTableExists(context.Background(), sqlDB, table)
+		if err != nil {
+			return fmt.Errorf("check required table %q: %w", table, err)
+		}
+		if !exists {
 			return fmt.Errorf("not a 3x-ui panel database: required table %q is missing", table)
 		}
 	}
+	unrecorded := readUnrecordedNodeWork(gdb)
 	for _, m := range migrationModels() {
 		if err := gdb.AutoMigrate(m); err != nil && !isIgnorableDuplicateColumnErr(gdb, err, m) {
 			return fmt.Errorf("upgrade panel schema for %T: %w", m, err)
 		}
+	}
+	// The file now has the tables, so InitDB can no longer tell that it predates them.
+	if err := unrecorded.mark(gdb); err != nil {
+		return fmt.Errorf("mark unrecorded node work: %w", err)
 	}
 	return nil
 }

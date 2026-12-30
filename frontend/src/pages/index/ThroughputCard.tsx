@@ -1,10 +1,11 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Card, theme } from 'antd';
+import { Alert, Card, Segmented, theme } from 'antd';
 import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
 
 import { SizeFormatter } from '@/utils';
 import { Sparkline } from '@/components/viz';
+import { setSpeedUnit, useSpeedFormatter, useSpeedUnit } from '@/hooks/useSpeedUnit';
 import type { Status } from '@/models/status';
 import { mean, peak } from './useOverviewHistory';
 
@@ -39,6 +40,9 @@ export default function ThroughputCard({
   const { token } = theme.useToken();
   const accent = token.colorPrimary;
   const downColor = token.colorTextTertiary;
+  const available = status.metricAvailable('netTraffic');
+  const formatSpeed = useSpeedFormatter();
+  const speedUnit = useSpeedUnit();
 
   const referenceLines = useMemo(
     () => [
@@ -49,32 +53,58 @@ export default function ThroughputCard({
   );
 
   return (
-    <Card hoverable styles={{ body: { padding: 0 } }}>
+    <Card hoverable className="ov-wide-card" styles={{ body: { padding: 0 } }}>
+      {!available && (
+        <Alert
+          type="warning"
+          showIcon
+          title={t('pages.settings.networkTrafficUnavailable')}
+          description={status.networkInterface?.error}
+        />
+      )}
+      {status.networkInterface?.name && available && (
+        <div className="ov-sub" style={{ padding: '8px 16px 0' }}>
+          {status.networkInterface.name}
+        </div>
+      )}
       <div className="ov-wide-head">
         <div>
           <div className="ov-kicker">{t('pages.index.overallSpeed')}</div>
           <div className="ov-sub">
-            {`${t('pages.index.throughputSub')} · ${t('pages.index.peak')} ${SizeFormatter.speedFormat(peak(down))}`}
+            {`${t('pages.index.throughputSub')} · ${t('pages.index.peak')} `}
+            <bdi>{formatSpeed(peak(down))}</bdi>
           </div>
         </div>
         <div className="ov-wide-legend">
           <div className="ov-legend-label">
-            <ArrowUpOutlined style={{ color: accent }} />
+            <ArrowUpOutlined aria-hidden style={{ color: accent }} />
             {t('pages.index.upload')}
-            <span className="ov-legend-num">{SizeFormatter.speedFormat(status.netIO.up)}</span>
+            <span className="ov-legend-num">{available ? formatSpeed(status.netIO.up) : '—'}</span>
           </div>
           <div className="ov-legend-label">
-            <ArrowDownOutlined style={{ color: downColor }} />
+            <ArrowDownOutlined aria-hidden style={{ color: downColor }} />
             {t('pages.index.download')}
-            <span className="ov-legend-num">{SizeFormatter.speedFormat(status.netIO.down)}</span>
+            <span className="ov-legend-num">
+              {available ? formatSpeed(status.netIO.down) : '—'}
+            </span>
           </div>
         </div>
+        <Segmented
+          size="small"
+          aria-label={t('pages.index.speedUnit')}
+          value={speedUnit}
+          options={[
+            { value: 'bytes', label: 'B/s' },
+            { value: 'bits', label: 'bit/s' },
+          ]}
+          onChange={setSpeedUnit}
+        />
       </div>
 
       <div className="ov-wide-chart">
         <Sparkline
-          data={up}
-          data2={down}
+          data={available ? up : []}
+          data2={available ? down : []}
           labels={labels}
           height={isMobile ? 100 : 100}
           strokeWidth={1.75}
@@ -86,7 +116,7 @@ export default function ThroughputCard({
           stroke2={downColor}
           name1={t('pages.index.upload')}
           name2={t('pages.index.download')}
-          yFormatter={SizeFormatter.speedFormat}
+          yFormatter={formatSpeed}
           referenceLines={referenceLines}
         />
       </div>
@@ -95,28 +125,36 @@ export default function ThroughputCard({
         <div>
           <div className="ov-kicker">{`${t('pages.index.avgUp')} ↑`}</div>
           <div className="ov-foot-value">
-            <ValueUnit text={SizeFormatter.speedFormat(mean(up))} />
+            {available ? <ValueUnit text={formatSpeed(mean(up))} /> : '—'}
           </div>
         </div>
         <span className="ov-foot-sep" />
         <div>
           <div className="ov-kicker">{`${t('pages.index.avgDl')} ↓`}</div>
           <div className="ov-foot-value">
-            <ValueUnit text={SizeFormatter.speedFormat(mean(down))} />
+            {available ? <ValueUnit text={formatSpeed(mean(down))} /> : '—'}
           </div>
         </div>
         <span className="ov-foot-spacer" />
         <div>
           <div className="ov-kicker">{t('pages.index.totalSent')}</div>
           <div className="ov-foot-value">
-            <ValueUnit text={SizeFormatter.sizeFormat(status.netTraffic.sent)} />
+            {available ? (
+              <ValueUnit text={SizeFormatter.sizeFormat(status.netTraffic.sent)} />
+            ) : (
+              '—'
+            )}
           </div>
         </div>
         <span className="ov-foot-sep" />
         <div>
           <div className="ov-kicker">{t('pages.index.totalReceived')}</div>
           <div className="ov-foot-value">
-            <ValueUnit text={SizeFormatter.sizeFormat(status.netTraffic.recv)} />
+            {available ? (
+              <ValueUnit text={SizeFormatter.sizeFormat(status.netTraffic.recv)} />
+            ) : (
+              '—'
+            )}
           </div>
         </div>
       </div>

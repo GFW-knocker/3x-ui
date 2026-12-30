@@ -40,6 +40,10 @@ icon: ArrowDownToLine
 
 选择 `monthly` 时，可以指定每月 1 至 31 日重置。如果当月没有指定日期，
 则在该月最后一天重置。
+
+开启**保留客户端用量**后，定时任务仅清零入站计数，客户端继续按自己的周期累计用量。
+关闭时，定时任务也会清零关联客户端在所有入站上的累计用量。
+为纳管入站开启此选项前，请先升级主面板及承载该入站的节点。
 </Step>
 
 </Steps>
@@ -57,8 +61,8 @@ icon: ArrowDownToLine
 | **WireGuard**          | 现代隧道协议。                                                            |
 | **AmneziaWG**          | 混淆版 WireGuard 分支，直接内置在面板进程中。参见 [AmneziaWG](/docs/config/amneziawg)。 |
 | **Hysteria2**          | 选择为 `hysteria`；面板生成 `hysteria2://` 链接。                         |
-| **HTTP**               | HTTP 代理。                                                               |
-| **Mixed (SOCKS/HTTP)** | SOCKS + HTTP 的组合监听器。                                               |
+| **HTTP**               | HTTP 代理。将**安全**设为 TLS 即可作为 HTTPS 代理提供服务。               |
+| **Mixed (SOCKS/HTTP)** | SOCKS + HTTP 的组合监听器。启用 TLS 后，客户端将其作为 HTTPS 代理使用。   |
 | **Dokodemo-door / Tunnel** | 端口转发 / 流量重定向。                                               |
 | **MTProto**            | Telegram MTProto 代理，由内置的 `mtg` 进程提供（而非 Xray）。             |
 | **TUIC**               | 基于 QUIC 的代理协议（v5），由进程内原生 Go 服务器提供。参见 [TUIC](/docs/config/tuic)。 |

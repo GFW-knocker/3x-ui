@@ -25,6 +25,8 @@ type Config struct {
 	Metrics          json_util.RawMessage `json:"metrics"`
 	Geodata          json_util.RawMessage `json:"geodata,omitempty"`
 	Env              json_util.RawMessage `json:"env,omitempty"`
+	// LostTargets are the outbound and balancer tags a disabled outbound kept out of this config.
+	LostTargets map[string]bool `json:"-"`
 }
 
 // Equals compares two Config instances for deep equality.

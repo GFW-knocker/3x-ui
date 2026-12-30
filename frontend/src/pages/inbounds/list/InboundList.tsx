@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState, type Key } from 'react';
 import { useLocation, useSearchParams } from 'react-router';
 import { useTranslation } from 'react-i18next';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Button,
   Card,
@@ -8,7 +9,6 @@ import {
   Dropdown,
   Input,
   Select,
-  Space,
   Switch,
   Table,
   Tag,
@@ -27,11 +27,14 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 
+import { invalidateInboundQueries } from '@/api/inboundInvalidation';
 import { HttpUtil } from '@/utils';
 import { activateOnKey } from '@/utils/a11y';
+import { canMoveInbound } from '@/lib/xray/node-protocols';
 
 import { buildRowActionsMenu } from './RowActions';
 import { useInboundColumns } from './useInboundColumns';
+import { readInboundSort, writeInboundSort, type InboundSortState } from './sortState';
 import { buildHostRemarksByInboundId, formatHostRemarksLabel } from './helpers';
 import InboundStatsModal from './InboundStatsModal';
 import type { DBInboundRecord, GeneralAction, InboundListProps, RowAction } from './types';
@@ -50,6 +53,7 @@ function HostRemarksSuffix({ remarks }: { remarks: string[] }) {
 export default function InboundList({
   dbInbounds,
   clientCount,
+  clientCountsPending,
   lastOnlineMap: _lastOnlineMap,
   inboundSpeed,
   expireDiff,
@@ -66,8 +70,10 @@ export default function InboundList({
   onBulkDelete,
 }: InboundListProps) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [statsRecord, setStatsRecord] = useState<DBInboundRecord | null>(null);
   const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
+  const [sortState, setSortState] = useState<InboundSortState | null>(readInboundSort);
   // Node filter (#4997): 'all' shows everything, 0 is the local-panel
   // sentinel (inbounds without a nodeId), otherwise a node id. Session-only.
   const [nodeFilter, setNodeFilter] = useState<number | 'all'>('all');
@@ -115,18 +121,15 @@ export default function InboundList({
     });
   }, [dbInbounds, nodeFilter, searchKey, hostRemarksByInboundId]);
 
-  const onSwitchEnable = useCallback(async (dbInbound: DBInboundRecord, next: boolean) => {
-    const previous = dbInbound.enable;
-    dbInbound.enable = next;
-    try {
+  const onSwitchEnable = useCallback(
+    async (dbInbound: DBInboundRecord, next: boolean) => {
       const formData = new FormData();
       formData.append('enable', String(next));
       const msg = await HttpUtil.post(`/panel/api/inbounds/setEnable/${dbInbound.id}`, formData);
-      if (!msg?.success) dbInbound.enable = previous;
-    } catch {
-      dbInbound.enable = previous;
-    }
-  }, []);
+      if (msg?.success) await invalidateInboundQueries(queryClient);
+    },
+    [queryClient],
+  );
 
   const hasAnyRemark = useMemo(
     () =>
@@ -166,6 +169,11 @@ export default function InboundList({
     if (ok) setSelectedRowKeys([]);
   }, [onBulkDelete, selectedRowKeys]);
 
+  const resetSort = useCallback(() => {
+    setSortState(null);
+    writeInboundSort(null);
+  }, []);
+
   const columns = useInboundColumns({
     hasAnyRemark,
     hasAnySubSortIndex,
@@ -173,10 +181,12 @@ export default function InboundList({
     nodesById,
     hostRemarksByInboundId,
     clientCount,
+    clientCountsPending,
     inboundSpeed,
     subEnable,
     expireDiff,
     trafficDiff,
+    sortState,
     onRowAction,
     onSwitchEnable,
   });
@@ -193,20 +203,24 @@ export default function InboundList({
 
   const generalActionsMenu: MenuProps = {
     items: [
-      { key: 'import', icon: <ImportOutlined />, label: t('pages.inbounds.importInbound') },
-      { key: 'export', icon: <ExportOutlined />, label: t('pages.inbounds.export') },
+      {
+        key: 'import',
+        icon: <ImportOutlined aria-hidden />,
+        label: t('pages.inbounds.importInbound'),
+      },
+      { key: 'export', icon: <ExportOutlined aria-hidden />, label: t('pages.inbounds.export') },
       ...(subEnable
         ? [
             {
               key: 'subs',
-              icon: <ExportOutlined />,
+              icon: <ExportOutlined aria-hidden />,
               label: `${t('pages.inbounds.export')} — ${t('pages.settings.subSettings')}`,
             },
           ]
         : []),
       {
         key: 'resetInbounds',
-        icon: <ReloadOutlined />,
+        icon: <ReloadOutlined aria-hidden />,
         label: t('pages.inbounds.resetAllTraffic'),
       },
     ],
@@ -215,13 +229,14 @@ export default function InboundList({
 
   return (
     <Card
+      size="small"
       hoverable
       title={
-        <Space>
+        <div className="card-toolbar">
           <Button
             type="primary"
             onClick={onAddInbound}
-            icon={<PlusOutlined />}
+            icon={<PlusOutlined aria-hidden />}
             aria-label={t('pages.inbounds.addInbound')}
           >
             {!isMobile && t('pages.inbounds.addInbound')}
@@ -229,7 +244,7 @@ export default function InboundList({
           <Dropdown trigger={['click']} menu={generalActionsMenu}>
             <Button
               type="primary"
-              icon={<MenuOutlined />}
+              icon={<MenuOutlined aria-hidden />}
               aria-label={t('pages.inbounds.generalActions')}
             >
               {!isMobile && t('pages.inbounds.generalActions')}
@@ -251,10 +266,20 @@ export default function InboundList({
             onChange={(e) => setSearchKey(e.target.value)}
             placeholder={t('search')}
             allowClear
-            prefix={<SearchOutlined />}
+            prefix={<SearchOutlined aria-hidden />}
             style={{ maxWidth: isMobile ? 110 : 200 }}
             aria-label={t('search')}
           />
+          {!isMobile && sortState !== null && (
+            <Button
+              size="small"
+              icon={<ReloadOutlined aria-hidden />}
+              onClick={resetSort}
+              data-testid="inbound-reset-sort"
+            >
+              {t('pages.inbounds.resetSortOrder')}
+            </Button>
+          )}
           {selectedRowKeys.length > 0 && (
             <>
               <Tag
@@ -267,7 +292,7 @@ export default function InboundList({
               </Tag>
               <Button
                 danger
-                icon={<DeleteOutlined />}
+                icon={<DeleteOutlined aria-hidden />}
                 onClick={handleBulkDelete}
                 aria-label={t('delete')}
               >
@@ -275,116 +300,125 @@ export default function InboundList({
               </Button>
             </>
           )}
-        </Space>
+        </div>
       }
     >
-      <Space orientation="vertical" style={{ width: '100%' }}>
-        {isMobile ? (
-          <div className="inbound-cards">
-            {visibleInbounds.length === 0 ? (
-              <div className="card-empty">
-                <ImportOutlined style={{ fontSize: 28, opacity: 0.5 }} />
-                <div>{t('noData')}</div>
+      {isMobile ? (
+        <div className="inbound-cards">
+          {visibleInbounds.length === 0 ? (
+            <div className="card-empty">
+              <ImportOutlined aria-hidden style={{ fontSize: 28, opacity: 0.5 }} />
+              <div>{t('noData')}</div>
+            </div>
+          ) : (
+            <>
+              <div className="card-bulk-bar">
+                <Checkbox
+                  checked={allSelected}
+                  indeterminate={someSelected}
+                  onChange={(e) => selectAll(e.target.checked)}
+                >
+                  {t('pages.inbounds.selectAll')}
+                </Checkbox>
+                {selectedRowKeys.length > 0 && (
+                  <span className="bulk-count">{selectedRowKeys.length}</span>
+                )}
               </div>
-            ) : (
-              <>
-                <div className="card-bulk-bar">
-                  <Checkbox
-                    checked={allSelected}
-                    indeterminate={someSelected}
-                    onChange={(e) => selectAll(e.target.checked)}
-                  >
-                    {t('pages.inbounds.selectAll')}
-                  </Checkbox>
-                  {selectedRowKeys.length > 0 && (
-                    <span className="bulk-count">{selectedRowKeys.length}</span>
-                  )}
-                </div>
-                {visibleInbounds.map((record) => (
-                  <div
-                    key={record.id}
-                    className={`inbound-card${selectedRowKeys.includes(record.id) ? ' is-selected' : ''}`}
-                  >
-                    <div className="card-head">
-                      <Checkbox
-                        checked={selectedRowKeys.includes(record.id)}
-                        onChange={(e) => toggleSelect(record.id, e.target.checked)}
-                      />
-                      <span className="card-id">#{record.id}</span>
-                      <span className="tag-name">
-                        <span className="inbound-remark">{record.remark}</span>
-                        <HostRemarksSuffix remarks={hostRemarksByInboundId.get(record.id) ?? []} />
-                      </span>
-                      <div className="card-actions">
-                        <Tooltip title={t('pages.inbounds.inboundInfo')}>
-                          <InfoCircleOutlined
-                            className="row-action-trigger"
-                            role="button"
-                            tabIndex={0}
-                            aria-label={t('pages.inbounds.inboundInfo')}
-                            onClick={() => setStatsRecord(record)}
-                            onKeyDown={activateOnKey(() => setStatsRecord(record))}
-                          />
-                        </Tooltip>
-                        <Switch
-                          checked={record.enable}
-                          size="small"
-                          onChange={(next) => onSwitchEnable(record, next)}
+              {visibleInbounds.map((record) => (
+                <div
+                  key={record.id}
+                  className={`inbound-card${selectedRowKeys.includes(record.id) ? ' is-selected' : ''}`}
+                >
+                  <div className="card-head">
+                    <Checkbox
+                      checked={selectedRowKeys.includes(record.id)}
+                      onChange={(e) => toggleSelect(record.id, e.target.checked)}
+                    />
+                    <span className="card-id">#{record.id}</span>
+                    <span className="tag-name">
+                      <span className="inbound-remark">{record.remark}</span>
+                      <HostRemarksSuffix remarks={hostRemarksByInboundId.get(record.id) ?? []} />
+                    </span>
+                    <div className="card-actions">
+                      <Tooltip title={t('pages.inbounds.inboundInfo')}>
+                        <InfoCircleOutlined
+                          className="row-action-trigger"
+                          role="button"
+                          tabIndex={0}
+                          aria-label={t('pages.inbounds.inboundInfo')}
+                          onClick={() => setStatsRecord(record)}
+                          onKeyDown={activateOnKey(() => setStatsRecord(record))}
                         />
-                        <Dropdown
-                          trigger={['click']}
-                          placement="bottomRight"
-                          menu={{
-                            items: buildRowActionsMenu({
-                              record,
-                              subEnable,
-                              t,
-                              isMobile: true,
-                              hasClients: (clientCount[record.id]?.clients || 0) > 0,
-                            }),
-                            onClick: ({ key }) =>
-                              onRowAction({ key: key as RowAction, dbInbound: record }),
-                          }}
-                        >
-                          <Button
-                            type="text"
-                            size="small"
-                            className="row-action-trigger"
-                            icon={<MoreOutlined />}
-                            aria-label={t('more')}
-                          />
-                        </Dropdown>
-                      </div>
+                      </Tooltip>
+                      <Switch
+                        aria-label={t('pages.inbounds.enable')}
+                        checked={record.enable}
+                        size="small"
+                        onChange={(next) => onSwitchEnable(record, next)}
+                      />
+                      <Dropdown
+                        trigger={['click']}
+                        placement="bottomRight"
+                        menu={{
+                          items: buildRowActionsMenu({
+                            record,
+                            subEnable,
+                            t,
+                            isMobile: true,
+                            canMove: canMoveInbound(record, nodesById.size > 0),
+                            hasClients: (clientCount[record.id]?.clients || 0) > 0,
+                          }),
+                          onClick: ({ key }) =>
+                            onRowAction({ key: key as RowAction, dbInbound: record }),
+                        }}
+                      >
+                        <Button
+                          type="text"
+                          size="small"
+                          className="row-action-trigger"
+                          icon={<MoreOutlined aria-hidden />}
+                          aria-label={t('more')}
+                        />
+                      </Dropdown>
                     </div>
                   </div>
-                ))}
-              </>
-            )}
-          </div>
-        ) : (
-          <Table
-            columns={columns}
-            dataSource={visibleInbounds}
-            rowKey={(r) => r.id}
-            rowSelection={{
-              selectedRowKeys,
-              onChange: (keys: Key[]) => setSelectedRowKeys(keys as number[]),
-            }}
-            pagination={paginationFor(visibleInbounds)}
-            scroll={{ x: tableScrollX }}
-            style={{ marginTop: 10 }}
-            size="small"
-            locale={{
-              emptyText: (
-                <div className="card-empty">
-                  <ImportOutlined style={{ fontSize: 32, marginBottom: 8 }} />
-                  <div>{t('noData')}</div>
                 </div>
-              ),
-            }}
-          />
-        )}
-      </Space>
+              ))}
+            </>
+          )}
+        </div>
+      ) : (
+        <Table
+          columns={columns}
+          dataSource={visibleInbounds}
+          rowKey={(r) => r.id}
+          rowSelection={{
+            selectedRowKeys,
+            onChange: (keys: Key[]) => setSelectedRowKeys(keys as number[]),
+          }}
+          onChange={(_pagination, _filters, sorter, extra) => {
+            if (extra.action !== 'sort') return;
+            const one = Array.isArray(sorter) ? sorter[0] : sorter;
+            const next =
+              one?.order && one.columnKey != null
+                ? { columnKey: String(one.columnKey), order: one.order }
+                : null;
+            setSortState(next);
+            writeInboundSort(next);
+          }}
+          pagination={paginationFor(visibleInbounds)}
+          scroll={{ x: tableScrollX }}
+          size="small"
+          locale={{
+            emptyText: (
+              <div className="card-empty">
+                <ImportOutlined aria-hidden style={{ fontSize: 32, marginBottom: 8 }} />
+                <div>{t('noData')}</div>
+              </div>
+            ),
+          }}
+        />
+      )}
 
       <InboundStatsModal
         open={isMobile && !!statsRecord}

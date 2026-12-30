@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
 	"github.com/GFW-knocker/3x-ui/v3/internal/xray"
@@ -100,6 +101,32 @@ func TestExpandRemarkVars_EdgeCases(t *testing.T) {
 	delayed := expandCtx(model.Client{}, xray.ClientTraffic{Enable: true, ExpiryTime: -864_000_000}, nil)
 	if got := expandRemarkVars("{{DAYS_LEFT}}", delayed); got != "10" {
 		t.Errorf("delayed-start DAYS_LEFT = %q, want 10", got)
+	}
+}
+
+func TestDaysLeftLabelRoundsUp(t *testing.T) {
+	const now = int64(1_700_000_000)
+	cases := []struct {
+		name     string
+		expiryMs int64
+		want     string
+	}{
+		{"unlimited", 0, "∞"},
+		{"thirty days less a few seconds", (now + 30*86400 - 5) * 1000, "30"},
+		{"exactly thirty days", (now + 30*86400) * 1000, "30"},
+		{"a second past thirty days", (now + 30*86400 + 1) * 1000, "31"},
+		{"one day less a few seconds", (now + 86400 - 5) * 1000, "1"},
+		{"an hour left", (now + 3600) * 1000, "1"},
+		{"expired", (now - 10) * 1000, "0"},
+		{"delayed start of ten days", -864_000_000, "10"},
+		{"delayed start of 36 hours", -36 * 3_600_000, "2"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := daysLeftLabelAt(c.expiryMs, now); got != c.want {
+				t.Errorf("daysLeftLabelAt(%d, %d) = %q, want %q", c.expiryMs, now, got, c.want)
+			}
+		})
 	}
 }
 
@@ -529,6 +556,8 @@ func TestGregorianToJalali(t *testing.T) {
 		{2024, 1, 1, 1402, 10, 11},
 		{2000, 3, 20, 1379, 1, 1},
 		{1979, 2, 11, 1357, 11, 22},
+		// 2124-01-01 lies three 33-year blocks and a year past the reference.
+		{2124, 1, 1, 1502, 10, 11},
 	}
 	for _, c := range cases {
 		jy, jm, jd := gregorianToJalali(c.gy, c.gm, c.gd)
@@ -536,6 +565,19 @@ func TestGregorianToJalali(t *testing.T) {
 			t.Errorf("gregorianToJalali(%d,%d,%d) = (%d,%d,%d), want (%d,%d,%d)",
 				c.gy, c.gm, c.gd, jy, jm, jd, c.jy, c.jm, c.jd)
 		}
+	}
+}
+
+// A node reports the expiry the remark renders, so a date hundreds of millions of years
+// out must not walk the calendar month by month on every subscription fetch.
+func TestGregorianToJalaliFarDatesTakeConstantTime(t *testing.T) {
+	start := time.Now()
+	if jy, _, _ := gregorianToJalali(292000000, 1, 1); jy < 290000000 {
+		t.Fatalf("year 292000000 converted to Jalali year %d", jy)
+	}
+	_, _, _ = gregorianToJalali(-292000000, 1, 1)
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Fatalf("converting far dates took %v", took)
 	}
 }
 

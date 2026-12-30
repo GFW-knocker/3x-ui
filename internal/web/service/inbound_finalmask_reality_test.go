@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database"
@@ -34,6 +36,16 @@ func TestValidateFinalMaskRealityCombo(t *testing.T) {
 		{
 			name:           "reality with tcp fragment finalmask",
 			streamSettings: `{"security":"reality","finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello"}}]}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "reality with a source filter, which the core runs",
+			streamSettings: `{"security":"reality","finalmask":{"tcp":[{"type":"filter","settings":{"blockedSourceIPs":["192.0.2.1"]}}]}}`,
+			wantErr:        false,
+		},
+		{
+			name:           "reality with a crashing mask behind an allowed one",
+			streamSettings: `{"security":"reality","finalmask":{"tcp":[{"type":"filter","settings":{}},{"type":"header-custom","settings":{}}]}}`,
 			wantErr:        true,
 		},
 		{
@@ -95,13 +107,13 @@ func TestAddInbound_IgnoresBoundIdAndCreatesNewRow(t *testing.T) {
 	setupConflictDB(t)
 	svc := &InboundService{}
 
-	first := &model.Inbound{Tag: "in-45100-tcp", Enable: true, Listen: "0.0.0.0", Port: 45100, Protocol: model.VLESS, Settings: `{"clients":[]}`}
+	first := &model.Inbound{Tag: "in-45100-tcp", Enable: true, Listen: "0.0.0.0", Port: 45100, Protocol: model.VLESS, Settings: `{"clients":[],"decryption":"none"}`}
 	created, _, err := svc.AddInbound(first)
 	if err != nil {
 		t.Fatalf("AddInbound first: %v", err)
 	}
 
-	second := &model.Inbound{Id: created.Id, Tag: "in-45101-tcp", Enable: true, Listen: "0.0.0.0", Port: 45101, Protocol: model.VLESS, Settings: `{"clients":[]}`}
+	second := &model.Inbound{Id: created.Id, Tag: "in-45101-tcp", Enable: true, Listen: "0.0.0.0", Port: 45101, Protocol: model.VLESS, Settings: `{"clients":[],"decryption":"none"}`}
 	if _, _, err := svc.AddInbound(second); err != nil {
 		t.Fatalf("AddInbound second: %v", err)
 	}
@@ -146,6 +158,29 @@ func TestAddInbound_AcceptsWireguardClientWithKey(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("WireGuard inbound with a keyed client was not created, row count = %d", count)
+	}
+}
+
+// The client endpoints already refuse a non-prefix allowedIPs entry; the inbound
+// form stored it verbatim, and a line break in it reaches every rendered .conf.
+func TestAddInbound_RejectsWireguardClientAllowedIPsThatIsNotAPrefix(t *testing.T) {
+	setupConflictDB(t)
+	svc := &InboundService{}
+
+	settings := `{"secretKey":"` + wgTestSecretKey() + `","mtu":1420,"clients":[{"email":"wgbad@x","enable":true,"privateKey":"keep-priv","publicKey":"keep-pub",` +
+		`"allowedIPs":["10.0.0.51/32\n[Interface]\nPostUp = touch /tmp/pwned"]}]}`
+	in := &model.Inbound{Tag: "in-45201-wg", Enable: true, Listen: "0.0.0.0", Port: 45201, Protocol: model.WireGuard, Settings: settings}
+	_, _, err := svc.AddInbound(in)
+	if err == nil || !strings.Contains(err.Error(), "invalid allowedIPs entry") {
+		t.Fatalf("AddInbound err = %v, want an invalid allowedIPs entry error", err)
+	}
+
+	var count int64
+	if err := database.GetDB().Model(&model.Inbound{}).Where("tag = ?", "in-45201-wg").Count(&count).Error; err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rejected WireGuard inbound was persisted anyway, row count = %d", count)
 	}
 }
 
@@ -212,4 +247,43 @@ func TestGetXrayConfig_HealsFinalMaskRealityCombo(t *testing.T) {
 		return
 	}
 	t.Fatalf("inbound in-44302-tcp not found in generated config")
+}
+
+// Healing takes out the crashing mask alone: the filter beside it screens source IPs, and the
+// QUIC tuning and UDP masks never meet REALITY.
+func TestGetXrayConfig_KeepsWhatRealityRunsBesideACrashingMask(t *testing.T) {
+	setupConflictDB(t)
+	seedInboundConflict(t, "in-44303-tcp", "0.0.0.0", 44303, model.VLESS,
+		`{"network":"tcp","security":"reality","realitySettings":{},"finalmask":{"tcp":[`+
+			`{"type":"filter","settings":{"blockedSourceIPs":["192.0.2.1"]}},`+
+			`{"type":"fragment","settings":{"packets":"tlshello"}},`+
+			`{"type":"proxy-protocol","settings":{"version":2}}],`+
+			`"udp":[{"type":"filter","settings":{"blockedSourceIPs":["192.0.2.1"]}}],"quicParams":{"congestion":"bbr"}}}`, `{"clients":[]}`)
+
+	cfg, err := (&XrayService{}).GetXrayConfig()
+	if err != nil {
+		t.Fatalf("GetXrayConfig: %v", err)
+	}
+	for i := range cfg.InboundConfigs {
+		if cfg.InboundConfigs[i].Tag != "in-44303-tcp" {
+			continue
+		}
+		var stream struct {
+			Finalmask json.RawMessage `json:"finalmask"`
+		}
+		if err := json.Unmarshal(cfg.InboundConfigs[i].StreamSettings, &stream); err != nil {
+			t.Fatalf("unmarshal emitted streamSettings: %v", err)
+		}
+		var got bytes.Buffer
+		if err := json.Compact(&got, stream.Finalmask); err != nil {
+			t.Fatalf("emitted finalmask %q: %v", stream.Finalmask, err)
+		}
+		const want = `{"quicParams":{"congestion":"bbr"},"tcp":[{"settings":{"blockedSourceIPs":["192.0.2.1"]},"type":"filter"},` +
+			`{"settings":{"version":2},"type":"proxy-protocol"}],"udp":[{"settings":{"blockedSourceIPs":["192.0.2.1"]},"type":"filter"}]}`
+		if got.String() != want {
+			t.Fatalf("emitted finalmask\n got: %s\nwant: %s", got.String(), want)
+		}
+		return
+	}
+	t.Fatal("inbound in-44303-tcp not found in generated config")
 }

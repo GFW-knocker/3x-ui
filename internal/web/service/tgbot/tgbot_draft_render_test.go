@@ -29,7 +29,8 @@ func TestClientDraftMessageRendersHTML(t *testing.T) {
 	draft.totalGB, draft.limitIP, draft.expiryTime = 0, 0, 0
 	draft.receiverInboundIDs = nil
 
-	out := (&Tgbot{}).BuildClientDraftMessage(draft)
+	tb := &Tgbot{}
+	out := tb.buildClientDraftMessage(draft, tb.resolveDraftFlow(draft.receiverInboundIDs))
 
 	if !strings.Contains(out, "<b>New client draft</b>") {
 		t.Errorf("draft title is not HTML markup: %q", out)
@@ -52,9 +53,8 @@ func draftLocalizer(t *testing.T, msgs ...*i18n.Message) {
 	bundle := i18n.NewBundle(language.MustParse("en-US"))
 	bundle.RegisterUnmarshalFunc("json", json.Unmarshal)
 	_ = bundle.AddMessages(language.MustParse("en-US"), msgs...)
-	orig := locale.LocalizerBot
-	t.Cleanup(func() { locale.LocalizerBot = orig })
-	locale.LocalizerBot = i18n.NewLocalizer(bundle, "en-US")
+	orig := locale.SwapBotLocalizer(i18n.NewLocalizer(bundle, "en-US"))
+	t.Cleanup(func() { locale.SwapBotLocalizer(orig) })
 }
 
 // Regression test: the wizard's own prompts are HTML-parsed as well, so the

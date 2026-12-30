@@ -2,6 +2,8 @@ package service
 
 import (
 	"encoding/json"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,14 +26,19 @@ const deleteTombstoneTTL = 90 * time.Second
 
 var (
 	inboundMutationLocksMu sync.Mutex
-	inboundMutationLocks   = map[int]*sync.Mutex{}
+	inboundMutationLocks   = map[int]*inboundMutationLock{}
 )
 
-func lockInbound(inboundId int) *sync.Mutex {
+type inboundMutationLock struct {
+	sync.Mutex
+	orphanOffset int
+}
+
+func lockInbound(inboundId int) *inboundMutationLock {
 	inboundMutationLocksMu.Lock()
 	m, ok := inboundMutationLocks[inboundId]
 	if !ok {
-		m = &sync.Mutex{}
+		m = &inboundMutationLock{}
 		inboundMutationLocks[inboundId] = m
 	}
 	inboundMutationLocksMu.Unlock()
@@ -39,17 +46,193 @@ func lockInbound(inboundId int) *sync.Mutex {
 	return m
 }
 
+// lockInboundsSorted locks unique inbound IDs in ascending order to prevent
+// deadlocks across concurrent multi-inbound operations.
+func lockInboundsSorted(inboundIds []int) func() {
+	_, unlock := lockInboundsSortedWithLocks(inboundIds)
+	return unlock
+}
+
+// Hold the locks from the database read through local runtime delivery.
+// Release may also be called before a fallback that reacquires the locks.
+func lockInboundsSortedWithLocks(inboundIds []int) (map[int]*inboundMutationLock, func()) {
+	if len(inboundIds) == 0 {
+		return nil, func() {}
+	}
+	ids := uniqueInts(inboundIds)
+	slices.Sort(ids)
+	locks := make([]*inboundMutationLock, len(ids))
+	byID := make(map[int]*inboundMutationLock, len(ids))
+	inboundMutationLocksMu.Lock()
+	for i, id := range ids {
+		m, ok := inboundMutationLocks[id]
+		if !ok {
+			m = &inboundMutationLock{}
+			inboundMutationLocks[id] = m
+		}
+		locks[i] = m
+		byID[id] = m
+	}
+	inboundMutationLocksMu.Unlock()
+	for _, m := range locks {
+		m.Lock()
+	}
+	var once sync.Once
+	return byID, func() {
+		once.Do(func() {
+			for i := len(locks) - 1; i >= 0; i-- {
+				locks[i].Unlock()
+			}
+		})
+	}
+}
+
+// compactAddOrphansBatched runs the rotating 400-entry bounded orphan cleanup
+// across spliced inbounds inside the serialized writer, deduplicating DB probes.
+func compactAddOrphansBatched(
+	tx *gorm.DB,
+	idxByID map[int]*fastSettingsIndex,
+	locks map[int]*inboundMutationLock,
+	ids []int,
+) (map[int]*fastSettingsIndex, map[int]int, map[int]bool, error) {
+	const budget = 400
+	type windowInfo struct {
+		offset  int
+		end     int
+		wrapped bool
+	}
+	windows := make(map[int]windowInfo, len(ids))
+	missing := make(map[string]struct{})
+	emails := make([]string, 0, budget)
+	for _, id := range ids {
+		idx := idxByID[id]
+		if idx == nil || !idx.canSplice() || len(idx.spans) == 0 {
+			continue
+		}
+		offset := 0
+		if lk := locks[id]; lk != nil {
+			offset = lk.orphanOffset
+		}
+		if offset >= len(idx.spans) {
+			offset = 0
+		}
+		end := min(offset+budget, len(idx.spans))
+		windows[id] = windowInfo{offset: offset, end: end, wrapped: end == len(idx.spans)}
+		for i := offset; i < end; i++ {
+			em := idx.spans[i].email
+			if em == "" {
+				continue
+			}
+			if _, seen := missing[em]; !seen {
+				missing[em] = struct{}{}
+				emails = append(emails, em)
+			}
+		}
+	}
+	if len(emails) > 0 {
+		for start := 0; start < len(emails); start += budget {
+			end := min(start+budget, len(emails))
+			var found []string
+			if err := tx.Model(&model.ClientRecord{}).Where("email IN ?", emails[start:end]).Pluck("email", &found).Error; err != nil {
+				return idxByID, nil, nil, err
+			}
+			for _, em := range found {
+				delete(missing, em)
+			}
+		}
+	}
+	nextOffsets := make(map[int]int, len(windows))
+	pruned := make(map[int]bool)
+	for _, id := range ids {
+		w, ok := windows[id]
+		if !ok {
+			continue
+		}
+		idx := idxByID[id]
+		var dropPos map[int]struct{}
+		if len(missing) > 0 {
+			for i := w.offset; i < w.end; i++ {
+				if _, orphan := missing[idx.spans[i].email]; orphan {
+					if dropPos == nil {
+						dropPos = make(map[int]struct{})
+					}
+					dropPos[i] = struct{}{}
+				}
+			}
+		}
+		next := w.end - len(dropPos)
+		if w.wrapped {
+			next = 0
+		}
+		nextOffsets[id] = next
+		if len(dropPos) > 0 {
+			_, newIdx := idx.spliceRemove(dropPos)
+			idxByID[id] = newIdx
+			pruned[id] = true
+		}
+	}
+	return idxByID, nextOffsets, pruned, nil
+}
+
+// compactAddOrphans checks one rotating window of old settings entries per add.
+// The caller holds the inbound lock and runs the check on the serialized writer.
+func compactAddOrphans(tx *gorm.DB, clients []any, offset int) ([]any, int, error) {
+	const budget = 400
+	if offset >= len(clients) {
+		offset = 0
+	}
+	end := min(offset+budget, len(clients))
+	window := clients[offset:end]
+	emails := make([]string, 0, len(window))
+	missing := make(map[string]struct{}, len(window))
+	for _, entry := range window {
+		_, email := clientEntryEmail(entry)
+		if _, seen := missing[email]; email != "" && !seen {
+			emails = append(emails, email)
+			missing[email] = struct{}{}
+		}
+	}
+	if len(emails) > 0 {
+		var found []string
+		if err := tx.Model(&model.ClientRecord{}).Where("email IN ?", emails).Pluck("email", &found).Error; err != nil {
+			return clients, offset, err
+		}
+		for _, email := range found {
+			delete(missing, email)
+		}
+	}
+	next := end
+	if len(missing) > 0 {
+		kept := slices.DeleteFunc(window, func(entry any) bool {
+			_, email := clientEntryEmail(entry)
+			_, orphan := missing[email]
+			return orphan
+		})
+		next = offset + len(kept)
+	}
+	wrapped := end == len(clients)
+	clients = slices.Delete(clients, next, end)
+	if wrapped {
+		next = 0
+	}
+	return clients, next, nil
+}
+
 func compactOrphans(db *gorm.DB, clients []any) []any {
+	return compactOrphansByEmail(db, clients, func(c any) string {
+		cm, _ := c.(map[string]any)
+		email, _ := cm["email"].(string)
+		return email
+	})
+}
+
+func compactOrphansByEmail[T any](db *gorm.DB, clients []T, emailOf func(T) string) []T {
 	if len(clients) == 0 {
 		return clients
 	}
 	emails := make([]string, 0, len(clients))
 	for _, c := range clients {
-		cm, ok := c.(map[string]any)
-		if !ok {
-			continue
-		}
-		if e, _ := cm["email"].(string); e != "" {
+		if e := emailOf(c); e != "" {
 			emails = append(emails, e)
 		}
 	}
@@ -72,14 +255,9 @@ func compactOrphans(db *gorm.DB, clients []any) []any {
 	if len(existing) == len(emails) {
 		return clients
 	}
-	out := make([]any, 0, len(existing))
+	out := make([]T, 0, len(existing))
 	for _, c := range clients {
-		cm, ok := c.(map[string]any)
-		if !ok {
-			out = append(out, c)
-			continue
-		}
-		e, _ := cm["email"].(string)
+		e := emailOf(c)
 		if e == "" {
 			out = append(out, c)
 			continue
@@ -119,6 +297,14 @@ func withdrawClientTombstones(emails ...string) {
 	}
 }
 
+// liftTombstonesOnCommit withdraws the delete tombstones of emails that a serialized tx gave to a new
+// or a renamed client once it commits; a rolled-back one leaves them standing.
+func liftTombstonesOnCommit(tx *gorm.DB, emails ...string) {
+	if state := serializedTxOf(tx); state != nil {
+		state.takenClientEmails = append(state.takenClientEmails, emails...)
+	}
+}
+
 func tombstoneClientEmails(emails []string) {
 	if len(emails) == 0 {
 		return
@@ -139,6 +325,21 @@ func tombstoneClientEmails(emails []string) {
 	}
 }
 
+func hasActiveDeleteTombstones() bool {
+	recentlyDeletedMu.Lock()
+	defer recentlyDeletedMu.Unlock()
+	if len(recentlyDeleted) == 0 {
+		return false
+	}
+	cutoff := time.Now().Add(-deleteTombstoneTTL)
+	for e, ts := range recentlyDeleted {
+		if ts.Before(cutoff) {
+			delete(recentlyDeleted, e)
+		}
+	}
+	return len(recentlyDeleted) > 0
+}
+
 func isClientEmailTombstoned(email string) bool {
 	if email == "" {
 		return false
@@ -156,172 +357,238 @@ func isClientEmailTombstoned(email string) bool {
 	return true
 }
 
-// dedupeSettingsClients collapses duplicate same-email client entries inside a
-// settings JSON blob, keeping the first occurrence. Node snapshots produced by
-// builds without the addInboundClient duplicate guard can carry duplicates
-// (#5770); adopting them verbatim would copy the duplication into the central
-// inbound. Returns the filtered JSON and whether anything was removed.
-func dedupeSettingsClients(settings string) (string, bool) {
-	if settings == "" {
+// settingsClientEntry is what these rewrites read of a client entry. A node's blob may
+// nest any value deeply, so entries stay raw text and only these fields are decoded.
+type settingsClientEntry struct {
+	Email      string          `json:"email"`
+	SubID      json.RawMessage `json:"subId"`
+	ExpiryTime json.RawMessage `json:"expiryTime"`
+	Enable     json.RawMessage `json:"enable"`
+}
+
+// splitSettingsClients decodes a settings blob one level deep; ok is false when it has
+// no client array to work on.
+func splitSettingsClients(settings string) (members map[string]json.RawMessage, entries []json.RawMessage, ok bool) {
+	if settings == "" || json.Unmarshal([]byte(settings), &members) != nil {
+		return nil, nil, false
+	}
+	if json.Unmarshal(members["clients"], &entries) != nil {
+		return nil, nil, false
+	}
+	return members, entries, true
+}
+
+func readSettingsClient(entry json.RawMessage) (settingsClientEntry, bool) {
+	var c settingsClientEntry
+	if len(entry) == 0 || entry[0] != '{' || json.Unmarshal(entry, &c) != nil {
+		return c, false
+	}
+	return c, true
+}
+
+// joinSettingsClients writes the blob back compactly; indenting it again would cost the
+// square of whatever depth the node nested into it.
+func joinSettingsClients(settings string, members map[string]json.RawMessage, entries []json.RawMessage) (string, bool) {
+	clients, err := json.Marshal(entries)
+	if err != nil {
 		return settings, false
 	}
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
-		return settings, false
-	}
-	clients, _ := parsed["clients"].([]any)
-	if len(clients) < 2 {
-		return settings, false
-	}
-	seen := make(map[string]struct{}, len(clients))
-	kept := make([]any, 0, len(clients))
-	for _, c := range clients {
-		if cm, ok := c.(map[string]any); ok {
-			if email, _ := cm["email"].(string); email != "" {
-				key := strings.ToLower(email)
-				if _, dup := seen[key]; dup {
-					continue
-				}
-				seen[key] = struct{}{}
-			}
-		}
-		kept = append(kept, c)
-	}
-	if len(kept) == len(clients) {
-		return settings, false
-	}
-	parsed["clients"] = kept
-	b, err := json.MarshalIndent(parsed, "", "  ")
+	members["clients"] = clients
+	b, err := json.Marshal(members)
 	if err != nil {
 		return settings, false
 	}
 	return string(b), true
 }
 
-// stripTombstonedClients drops just-deleted client entries from a node
-// snapshot's settings JSON so adopting a stale snapshot can't re-add them to
-// the central inbound while the delete tombstone is live. Returns the filtered
-// JSON and whether anything was removed.
-func stripTombstonedClients(settings string) (string, bool) {
-	if settings == "" {
+// dedupeSettingsClientsCached keeps the first of several same-email entries: snapshots from
+// builds without the duplicate guard would otherwise copy the duplication here (#5770).
+func dedupeSettingsClientsCached(settings string, cache *nodeSettingsCache) (string, bool) {
+	raw := cache.rawMeta(settings)
+	if !raw.ok || len(raw.meta) < 2 {
 		return settings, false
 	}
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
+	seen := make(map[string]struct{}, len(raw.meta))
+	hasDup := false
+	for _, m := range raw.meta {
+		if m.ok && m.email != "" {
+			key := strings.ToLower(m.email)
+			if _, dup := seen[key]; dup {
+				hasDup = true
+				break
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	if !hasDup {
 		return settings, false
 	}
-	clients, _ := parsed["clients"].([]any)
-	if len(clients) == 0 {
+	members, entries, ok := splitSettingsClients(settings)
+	if !ok || len(entries) < 2 {
 		return settings, false
 	}
-	kept := make([]any, 0, len(clients))
-	for _, c := range clients {
-		if cm, ok := c.(map[string]any); ok {
-			if email, _ := cm["email"].(string); email != "" && isClientEmailTombstoned(email) {
+	metaAligned := len(raw.meta) == len(entries)
+	clear(seen)
+	kept := make([]json.RawMessage, 0, len(entries))
+	for i, entry := range entries {
+		var email string
+		var entryOK bool
+		if metaAligned {
+			email, entryOK = raw.meta[i].email, raw.meta[i].ok
+		} else {
+			c, cOK := readSettingsClient(entry)
+			email, entryOK = c.Email, cOK
+		}
+		if entryOK && email != "" {
+			key := strings.ToLower(email)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		kept = append(kept, entry)
+	}
+	if len(kept) == len(entries) {
+		return settings, false
+	}
+	return joinSettingsClients(settings, members, kept)
+}
+
+// stripTombstonedClientsCached drops just-deleted clients from a node's settings so a
+// stale snapshot cannot re-add them while the delete tombstone is live.
+func stripTombstonedClientsCached(settings string, cache *nodeSettingsCache) (string, bool) {
+	if !hasActiveDeleteTombstones() {
+		return settings, false
+	}
+	raw := cache.rawMeta(settings)
+	if !raw.ok || len(raw.meta) == 0 {
+		return settings, false
+	}
+	hasMatch := false
+	for _, m := range raw.meta {
+		if m.ok && m.email != "" && isClientEmailTombstoned(m.email) {
+			hasMatch = true
+			break
+		}
+	}
+	if !hasMatch {
+		return settings, false
+	}
+	members, entries, ok := splitSettingsClients(settings)
+	if !ok || len(entries) == 0 {
+		return settings, false
+	}
+	metaAligned := len(raw.meta) == len(entries)
+	kept := make([]json.RawMessage, 0, len(entries))
+	for i, entry := range entries {
+		var email string
+		var entryOK bool
+		if metaAligned {
+			email, entryOK = raw.meta[i].email, raw.meta[i].ok
+		} else {
+			c, cOK := readSettingsClient(entry)
+			email, entryOK = c.Email, cOK
+		}
+		if entryOK && email != "" && isClientEmailTombstoned(email) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if len(kept) == len(entries) {
+		return settings, false
+	}
+	return joinSettingsClients(settings, members, kept)
+}
+
+// liftClientLifecycleInSettingsCached rewrites adopted settings from master traffic
+// so a lagging node blob cannot store pre-extension expiry/enable (#6228).
+func liftClientLifecycleInSettingsCached(settings string, trafficByEmail map[string]*xray.ClientTraffic, cache *nodeSettingsCache) (string, bool) {
+	if len(trafficByEmail) == 0 {
+		return settings, false
+	}
+	raw := cache.rawMeta(settings)
+	if !raw.ok || len(raw.meta) == 0 {
+		return settings, false
+	}
+	needsLift := false
+	for _, m := range raw.meta {
+		if _, _, change := nodeLifecycleLift(m, trafficByEmail); change {
+			needsLift = true
+			break
+		}
+	}
+	if !needsLift {
+		return settings, false
+	}
+	members, entries, ok := splitSettingsClients(settings)
+	if !ok || len(entries) == 0 {
+		return settings, false
+	}
+	metaAligned := len(raw.meta) == len(entries)
+	changed := false
+	for i, entry := range entries {
+		if metaAligned {
+			if _, _, change := nodeLifecycleLift(raw.meta[i], trafficByEmail); !change {
 				continue
 			}
 		}
-		kept = append(kept, c)
-	}
-	if len(kept) == len(clients) {
-		return settings, false
-	}
-	parsed["clients"] = kept
-	b, err := json.MarshalIndent(parsed, "", "  ")
-	if err != nil {
-		return settings, false
-	}
-	return string(b), true
-}
-
-// liftClientLifecycleInSettings rewrites adopted settings from master traffic
-// so a lagging node blob cannot store pre-extension expiry/enable (#6228).
-func liftClientLifecycleInSettings(settings string, trafficByEmail map[string]*xray.ClientTraffic) (string, bool) {
-	if settings == "" || len(trafficByEmail) == 0 {
-		return settings, false
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
-		return settings, false
-	}
-	clients, _ := parsed["clients"].([]any)
-	if len(clients) == 0 {
-		return settings, false
-	}
-	changed := false
-	for i := range clients {
-		cm, ok := clients[i].(map[string]any)
-		if !ok {
+		// Even the cached fast path must read the raw field to distinguish an omitted expiry.
+		merged, enabled, change := nodeLifecycleLift(parseSingleSettingsMeta(entry), trafficByEmail)
+		if !change {
 			continue
 		}
-		email, _ := cm["email"].(string)
-		if email == "" {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(entry, &fields) != nil {
 			continue
 		}
-		tr := trafficByEmail[email]
-		if tr == nil {
+		fields["expiryTime"] = json.RawMessage(strconv.FormatInt(merged, 10))
+		fields["enable"] = json.RawMessage(strconv.FormatBool(enabled))
+		rewritten, err := json.Marshal(fields)
+		if err != nil {
 			continue
 		}
-		nodeExpiry, hasExpiry := jsonClientInt64(cm["expiryTime"])
-		if !hasExpiry {
-			continue
-		}
-		merged := mergeActivationExpiry(tr.ExpiryTime, nodeExpiry)
-		if merged != nodeExpiry {
-			cm["expiryTime"] = merged
-			changed = true
-		}
-		// tr is the already-merged master row, authoritative in both directions:
-		// a lagging blob must not re-enable a disabled client either (#4917).
-		if nodeEnable, _ := cm["enable"].(bool); nodeEnable != tr.Enable {
-			cm["enable"] = tr.Enable
-			changed = true
-		}
-		clients[i] = cm
+		entries[i] = rewritten
+		changed = true
 	}
 	if !changed {
 		return settings, false
 	}
-	parsed["clients"] = clients
-	b, err := json.MarshalIndent(parsed, "", "  ")
-	if err != nil {
-		return settings, false
-	}
-	return string(b), true
+	return joinSettingsClients(settings, members, entries)
 }
 
-// settingsClientAbsoluteExpiries indexes the absolute (>0) expiryTime of every
+func nodeLifecycleLift(m parsedSettingsMeta, trafficByEmail map[string]*xray.ClientTraffic) (expiry int64, enable, changed bool) {
+	if !m.ok || m.email == "" || !m.mayHaveExpiry {
+		return 0, false, false
+	}
+	tr := trafficByEmail[m.email]
+	if tr == nil {
+		return 0, false, false
+	}
+	expiry = mergeActivationExpiry(tr.ExpiryTime, m.expiryTime)
+	// The merged master row also prevents a lagging node from re-enabling a client (#4917).
+	return expiry, tr.Enable, expiry != m.expiryTime || tr.Enable != m.enable
+}
+
+// settingsClientAbsoluteExpiriesCached indexes the absolute (>0) expiryTime of every
 // client in a settings blob. Never nil, so callers can cache it per inbound.
-func settingsClientAbsoluteExpiries(settings string) map[string]int64 {
+func settingsClientAbsoluteExpiriesCached(settings string, cache *nodeSettingsCache) map[string]int64 {
 	out := map[string]int64{}
-	if settings == "" {
+	raw := cache.rawMeta(settings)
+	if !raw.ok {
 		return out
 	}
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
-		return out
-	}
-	clients, _ := parsed["clients"].([]any)
-	for _, c := range clients {
-		cm, ok := c.(map[string]any)
-		if !ok {
-			continue
-		}
-		email, _ := cm["email"].(string)
-		if email == "" {
-			continue
-		}
-		if exp, has := jsonClientInt64(cm["expiryTime"]); has && exp > 0 {
-			out[email] = exp
+	for _, m := range raw.meta {
+		if m.ok && m.email != "" && m.expiryTime > 0 {
+			out[m.email] = m.expiryTime
 		}
 	}
 	return out
 }
 
-func jsonClientInt64(v any) (int64, bool) {
-	// json.Unmarshal into map[string]any yields float64 for numbers.
-	n, ok := v.(float64)
-	if !ok {
+// jsonClientInt64 reads a JSON number, as encoding/json would into a float64.
+func jsonClientInt64(raw json.RawMessage) (int64, bool) {
+	var n float64
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil {
 		return 0, false
 	}
 	return int64(n), true

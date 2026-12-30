@@ -38,14 +38,20 @@ import {
 } from './balancer-loopback';
 import { planBalancerDeletion, applyBalancerDeletion } from '../reference-cleanup';
 import DeletionImpactList from '../DeletionImpactList';
+import {
+  resolveOutboundAvailability,
+  type ExternalOutbounds,
+} from '@/lib/xray/outbound-availability';
+import { outboundTagOptions } from '@/lib/xray/outbound-tag-options';
 import ObservatorySettingsTab from './ObservatorySettingsTab';
 import { catTabLabel } from '@/pages/settings/catTabLabel';
 import { HttpUtil } from '@/utils';
 import type { XraySettingsValue, SetTemplate } from '@/hooks/useXraySetting';
-import type {
-  BalancerObject,
-  BalancerStrategySettings,
-  BalancerStrategyType,
+import {
+  normalizeStrategyType,
+  type BalancerObject,
+  type BalancerStrategySettings,
+  type BalancerStrategyType,
 } from '@/schemas/routing';
 
 // Live state of one balancer inside the running core, as reported by the
@@ -61,6 +67,7 @@ interface BalancersTabProps {
   templateSettings: XraySettingsValue | null;
   setTemplateSettings: SetTemplate;
   clientReverseTags: string[];
+  externalOutbounds?: ExternalOutbounds;
   subscriptionOutboundTags?: string[];
   isMobile: boolean;
 }
@@ -88,6 +95,7 @@ export default function BalancersTab({
   templateSettings,
   setTemplateSettings,
   clientReverseTags,
+  externalOutbounds,
   subscriptionOutboundTags,
   isMobile,
 }: BalancersTabProps) {
@@ -108,7 +116,7 @@ export default function BalancersTab({
     return list.map((b, idx) => ({
       key: idx,
       tag: b.tag || '',
-      strategy: (b.strategy?.type ?? 'random') as BalancerStrategyType,
+      strategy: normalizeStrategyType(b.strategy?.type ?? '') as BalancerStrategyType,
       selector: b.selector || [],
       fallbackTag: b.fallbackTag || '',
       displayFallbackTag: resolveLoopbackFallback(templateSettings!, b.fallbackTag || ''),
@@ -130,6 +138,11 @@ export default function BalancersTab({
     return [...tags];
   }, [templateSettings?.outbounds, clientReverseTags, subscriptionOutboundTags]);
 
+  const availability = useMemo(
+    () => resolveOutboundAvailability(templateSettings, externalOutbounds),
+    [templateSettings, externalOutbounds],
+  );
+
   const otherTags = useMemo(() => {
     if (editingIndex == null) return rows.map((b) => b.tag).filter(Boolean);
     return rows
@@ -143,8 +156,8 @@ export default function BalancersTab({
   }, [otherTags]);
 
   const overrideOptions: Array<{ value: string; label: React.ReactNode }> = useMemo(() => {
-    return outboundTags.map((tag) => ({ value: tag, label: tag }));
-  }, [outboundTags]);
+    return outboundTagOptions(outboundTags, availability.outbounds, t('disabled'));
+  }, [outboundTags, availability, t]);
 
   const mutate = useCallback(
     (mutator: (next: XraySettingsValue) => void) => {
@@ -324,7 +337,7 @@ export default function BalancersTab({
                 aria-label={t('edit')}
                 shape="circle"
                 size="small"
-                icon={<EditOutlined />}
+                icon={<EditOutlined aria-hidden />}
                 onClick={() => openEdit(index)}
               />
             )}
@@ -338,7 +351,7 @@ export default function BalancersTab({
                           key: 'edit',
                           label: (
                             <>
-                              <EditOutlined /> {t('edit')}
+                              <EditOutlined aria-hidden /> {t('edit')}
                             </>
                           ),
                           onClick: () => openEdit(index),
@@ -350,7 +363,7 @@ export default function BalancersTab({
                     danger: true,
                     label: (
                       <>
-                        <DeleteOutlined /> {t('delete')}
+                        <DeleteOutlined aria-hidden /> {t('delete')}
                       </>
                     ),
                     onClick: () => confirmDelete(index),
@@ -358,7 +371,12 @@ export default function BalancersTab({
                 ],
               }}
             >
-              <Button aria-label={t('more')} shape="circle" size="small" icon={<MoreOutlined />} />
+              <Button
+                aria-label={t('more')}
+                shape="circle"
+                size="small"
+                icon={<MoreOutlined aria-hidden />}
+              />
             </Dropdown>
           </div>
         </div>
@@ -458,6 +476,7 @@ export default function BalancersTab({
         return (
           <Select
             size="small"
+            aria-label={t('pages.xray.balancerOverride')}
             style={{ width: 170 }}
             placeholder={t('pages.xray.balancerOverridePh')}
             allowClear
@@ -475,20 +494,20 @@ export default function BalancersTab({
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       {rows.length === 0 ? (
         <Empty description={t('emptyBalancersDesc')}>
-          <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>
+          <Button type="primary" icon={<PlusOutlined aria-hidden />} onClick={openAdd}>
             {t('pages.xray.Balancers')}
           </Button>
         </Empty>
       ) : (
         <>
           <Space>
-            <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>
+            <Button type="primary" icon={<PlusOutlined aria-hidden />} onClick={openAdd}>
               {t('pages.xray.Balancers')}
             </Button>
             <Tooltip title={t('pages.xray.balancerLiveRefresh')}>
               <Button
                 aria-label={t('pages.xray.balancerLiveRefresh')}
-                icon={<SyncOutlined spin={liveLoading} />}
+                icon={<SyncOutlined aria-hidden spin={liveLoading} />}
                 onClick={refreshLive}
               />
             </Tooltip>
@@ -516,7 +535,7 @@ export default function BalancersTab({
           {
             key: 'balancers',
             label: catTabLabel(
-              <DeploymentUnitOutlined />,
+              <DeploymentUnitOutlined aria-hidden />,
               t('pages.xray.tabBalancerSettings'),
               isMobile,
             ),
@@ -524,7 +543,11 @@ export default function BalancersTab({
           },
           {
             key: 'observatory',
-            label: catTabLabel(<RadarChartOutlined />, t('pages.xray.tabObservatory'), isMobile),
+            label: catTabLabel(
+              <RadarChartOutlined aria-hidden />,
+              t('pages.xray.tabObservatory'),
+              isMobile,
+            ),
             children: (
               <ObservatorySettingsTab templateSettings={templateSettings} mutate={mutate} />
             ),
@@ -537,6 +560,7 @@ export default function BalancersTab({
         open={modalOpen}
         balancer={editingBalancer}
         outboundTags={outboundTags}
+        availability={availability}
         balancerTags={balancerTags}
         balancers={balancerObjects}
         templateSettings={templateSettings}

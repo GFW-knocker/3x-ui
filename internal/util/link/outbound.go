@@ -5,18 +5,27 @@
 package link
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
+	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/common"
 	"github.com/GFW-knocker/3x-ui/v3/internal/util/maskcompat"
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/streamcompat"
 )
 
 // Outbound is the minimal shape we emit for each parsed link.
@@ -30,6 +39,10 @@ type ParseResult struct {
 	Outbound Outbound
 	Identity string
 }
+
+// MaxSubscriptionOutbounds caps the outbounds one document yields: each is held, validated
+// and merged into the core's config, and the byte cap alone allows hundreds of thousands.
+const MaxSubscriptionOutbounds = 2000
 
 // ParseSubscriptionBody accepts the raw body returned by a subscription URL.
 // It handles the common case where the body is a base64-encoded blob of
@@ -51,13 +64,17 @@ func ParseSubscriptionBody(body []byte) ([]Outbound, []string, error) {
 	var outbounds []Outbound
 	var identities []string
 	seen := map[string]int{}
+	inflateBudget := maxSubscriptionInflatedBytes
 
 	for _, ln := range lines {
+		if len(outbounds) >= MaxSubscriptionOutbounds {
+			break
+		}
 		ln = strings.TrimSpace(ln)
 		if ln == "" || strings.HasPrefix(ln, "#") {
 			continue
 		}
-		res, err := ParseLink(ln)
+		res, err := parseLink(ln, &inflateBudget)
 		if err != nil || res == nil {
 			// Ignore unparseable lines (comments, unsupported protocols, etc.)
 			continue
@@ -117,8 +134,51 @@ func splitLines(s string) []string {
 //   - ss:// (modern and legacy)
 //   - hysteria2:// (also hy2://)
 //   - wireguard:// (also wg://)
+//   - vpn:// (AmneziaWG: 3x-ui plain .conf or AmneziaVPN app key)
 func ParseLink(link string) (*ParseResult, error) {
-	link = strings.TrimSpace(link)
+	return parseLink(link, nil)
+}
+
+// parseLink draws inflated vpn:// bytes from inflateBudget when non-nil, so a whole
+// subscription stays bounded, not just each key.
+func parseLink(link string, inflateBudget *int) (*ParseResult, error) {
+	res, err := parseLinkByScheme(strings.TrimSpace(link), inflateBudget)
+	if err != nil {
+		return nil, err
+	}
+	dropHostLocalKeys(res.Outbound)
+	if !nestsWithin(map[string]any(res.Outbound), maxOutboundDepth) {
+		return nil, fmt.Errorf("link nests JSON deeper than %d levels", maxOutboundDepth)
+	}
+	return res, nil
+}
+
+// maxOutboundDepth bounds the JSON a link can nest into its outbound (the deepest real shape,
+// an xhttp download stream's finalmask, is about 11): pretty-printing costs depth squared.
+const maxOutboundDepth = 16
+
+func nestsWithin(v any, depth int) bool {
+	if depth < 0 {
+		return false
+	}
+	switch v := v.(type) {
+	case map[string]any:
+		for _, child := range v {
+			if !nestsWithin(child, depth-1) {
+				return false
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if !nestsWithin(child, depth-1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func parseLinkByScheme(link string, inflateBudget *int) (*ParseResult, error) {
 	switch {
 	case strings.HasPrefix(link, "vmess://"):
 		return parseVmess(link)
@@ -132,8 +192,33 @@ func ParseLink(link string) (*ParseResult, error) {
 		return parseHysteria2(link)
 	case strings.HasPrefix(link, "wireguard://"), strings.HasPrefix(link, "wg://"):
 		return parseWireguard(link)
+	case strings.HasPrefix(link, "vpn://"):
+		return parseAmneziaVPN(link, inflateBudget)
 	default:
 		return nil, fmt.Errorf("unsupported link scheme")
+	}
+}
+
+// hostLocalKeys redirect the core's dial or name files on the importing host; extra=, fm= and
+// vmess JSON copy provider keys verbatim, and the core binds keys case-folded.
+var hostLocalKeys = []string{"dialerProxy", "certificateFile", "keyFile", "masterKeyLog"}
+
+func dropHostLocalKeys(v any) {
+	switch v := v.(type) {
+	case map[string]any:
+		for key, child := range v {
+			if slices.ContainsFunc(hostLocalKeys, func(k string) bool { return strings.EqualFold(k, key) }) {
+				delete(v, key)
+				continue
+			}
+			dropHostLocalKeys(child)
+		}
+	case Outbound:
+		dropHostLocalKeys(map[string]any(v))
+	case []any:
+		for _, child := range v {
+			dropHostLocalKeys(child)
+		}
 	}
 }
 
@@ -141,26 +226,25 @@ func ParseLink(link string) (*ParseResult, error) {
 
 func parseVmess(link string) (*ParseResult, error) {
 	b64 := strings.TrimPrefix(link, "vmess://")
-	// vmess:// base64(json)
-	raw, err := base64.StdEncoding.DecodeString(padBase64(b64))
-	if err != nil {
-		// Some providers use raw URL-safe
-		raw, err = base64.RawURLEncoding.DecodeString(b64)
-	}
+	// vmess:// base64(json), standard or URL-safe, padded or not
+	raw, err := base64DecodeFlexible(b64)
 	if err != nil {
 		return nil, fmt.Errorf("vmess decode: %w", err)
 	}
 	var j map[string]any
-	if err := json.Unmarshal(raw, &j); err != nil {
+	if err := json.Unmarshal([]byte(raw), &j); err != nil {
 		return nil, fmt.Errorf("vmess json: %w", err)
 	}
 
 	identity := vmessIdentity(j)
 
-	network := getString(j, "net", "tcp")
+	network := common.CanonicalTransport(firstNonEmpty(getString(j, "net", ""), "tcp"))
 	security := "none"
-	if tls, _ := j["tls"].(string); tls == "tls" {
-		security = "tls"
+	if tls, _ := j["tls"].(string); tls == "tls" || tls == "reality" {
+		security = tls
+	}
+	if security == "reality" && strings.TrimSpace(getString(j, "pbk", "")) == "" {
+		return nil, errors.New("vmess REALITY link missing public key")
 	}
 	stream := buildStream(network, security)
 
@@ -191,30 +275,33 @@ func parseVmess(link string) (*ParseResult, error) {
 		xh["path"] = getString(j, "path", "/")
 		if m := getString(j, "mode", ""); m != "" {
 			xh["mode"] = m
+		} else if m := getString(j, "type", ""); m == "auto" || m == "packet-up" || m == "stream-up" || m == "stream-one" {
+			xh["mode"] = m
 		}
-		// xhttp advanced keys are passed through if present in the json
-		for _, k := range []string{"xPaddingBytes", "scMaxEachPostBytes", "scMinPostsIntervalMs"} {
+		for _, k := range vmessXhttpKeys {
 			if v, ok := j[k]; ok {
 				xh[k] = v
 			}
 		}
+		renameLegacyXhttpKeys(xh)
 	case "tcp":
 		if getString(j, "type", "") == "http" {
-			stream["tcpSettings"] = map[string]any{
-				"header": map[string]any{
-					"type": "http",
-					"request": map[string]any{
-						"version": "1.1",
-						"method":  "GET",
-						"path":    splitComma(getString(j, "path", "/")),
-						"headers": map[string]any{"Host": splitComma(getString(j, "host", ""))},
-					},
-				},
-			}
+			stream["tcpSettings"] = tcpHTTPSettings(getString(j, "host", ""), getString(j, "path", "/"))
 		}
+	case "kcp":
+		applyTransport(stream, url.Values{"mtu": {strconv.Itoa(num(j["mtu"]))}, "tti": {strconv.Itoa(num(j["tti"]))}})
 	}
 
-	if security == "tls" {
+	// The vmess object carries fm as-is and the mKCP header and seed as type and path.
+	maskParams := url.Values{"fm": {getString(j, "fm", "")}}
+	if network == "kcp" {
+		maskParams.Set("headerType", getString(j, "type", ""))
+		maskParams.Set("seed", getString(j, "path", ""))
+	}
+	applyFinalMask(stream, maskParams)
+
+	switch security {
+	case "tls":
 		tls := stream["tlsSettings"].(map[string]any)
 		tls["serverName"] = getString(j, "sni", "")
 		tls["fingerprint"] = getString(j, "fp", "")
@@ -226,34 +313,112 @@ func parseVmess(link string) (*ParseResult, error) {
 		tls["echConfigList"] = getString(j, "ech", "")
 		tls["verifyPeerCertByName"] = getString(j, "vcn", "")
 		tls["pinnedPeerCertSha256"] = getString(j, "pcs", "")
-		tls["allowInsecure"] = truthy(j["allowInsecure"])
+		if truthy(j["allowInsecure"]) {
+			tls["allowInsecure"] = true
+		}
+		if cs := getString(j, "cs", ""); cs != "" {
+			tls["cipherSuites"] = cs
+		}
+	case "reality":
+		params := url.Values{}
+		for _, field := range []string{"sni", "fp", "pbk", "sid", "spx", "pqv"} {
+			if value, ok := j[field].(string); ok {
+				params.Set(field, value)
+			}
+		}
+		applySecurity(stream, params)
 	}
 
 	port := num(j["port"])
-	scy := getString(j, "scy", "auto")
-	if scy == "none" || scy == "zero" {
+	if port <= 0 {
+		port = 443
+	}
+	scy := getString(j, "scy", "")
+	if scy == "" || scy == "none" || scy == "zero" {
 		scy = "auto"
 	}
 	ob := Outbound{
 		"protocol": "vmess",
 		"tag":      getString(j, "ps", ""),
 		"settings": map[string]any{
-			"vnext": []any{
-				map[string]any{
-					"address": getString(j, "add", ""),
-					"port":    port,
-					"users": []any{
-						map[string]any{
-							"id":       getString(j, "id", ""),
-							"security": scy,
-						},
-					},
-				},
-			},
+			"address":  getString(j, "add", ""),
+			"port":     port,
+			"id":       getString(j, "id", ""),
+			"security": scy,
 		},
 		"streamSettings": stream,
 	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
+}
+
+// vmessXhttpKeys are the XHTTP fields a vmess link carries inline, where vless/trojan put them in extra.
+var vmessXhttpKeys = []string{
+	"xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod",
+	"sessionIDPlacement", "sessionIDKey", "sessionIDTable", "sessionIDLength",
+	"seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkHTTPMethod", "uplinkChunkSize",
+	"scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs",
+	"serverMaxHeaderBytes", "noSSEHeader", "noGRPCHeader", "xmux", "downloadSettings", "headers",
+	"sessionPlacement", "sessionKey",
+}
+
+// xhttpLegacyAliases maps the pre-rename session keys older links carry onto the current ones.
+var xhttpLegacyAliases = map[string]string{
+	"sessionPlacement": "sessionIDPlacement",
+	"sessionKey":       "sessionIDKey",
+}
+
+// renameLegacyXhttpKeys moves a pre-rename key onto its current name unless that is set already.
+func renameLegacyXhttpKeys(xh map[string]any) {
+	for legacy, renamed := range xhttpLegacyAliases {
+		if _, set := xh[renamed]; !set {
+			if v, ok := xh[legacy].(string); ok && v != "" {
+				xh[renamed] = v
+			}
+		}
+		delete(xh, legacy)
+	}
+}
+
+// XHTTP fields a vless/trojan/ss link may carry as query params rather than in extra, by JSON type.
+var (
+	xhttpStringParams = []string{
+		"xPaddingBytes", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod",
+		"sessionIDPlacement", "sessionIDKey", "sessionIDTable", "sessionIDLength",
+		"seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkHTTPMethod",
+		"scMaxEachPostBytes", "scMinPostsIntervalMs", "scStreamUpServerSecs",
+	}
+	xhttpIntParams  = []string{"scMaxBufferedPosts", "serverMaxHeaderBytes", "uplinkChunkSize"}
+	xhttpBoolParams = []string{"xPaddingObfsMode", "noSSEHeader", "noGRPCHeader"}
+)
+
+// applyXhttpParams lets a query param override extra; xray-core reads the int fields only as JSON
+// numbers, and uplinkChunkSize also as a "min-max" string.
+func applyXhttpParams(xh map[string]any, p url.Values) {
+	for _, k := range xhttpStringParams {
+		if v := p.Get(k); v != "" {
+			xh[k] = v
+		}
+	}
+	for _, k := range xhttpIntParams {
+		v := p.Get(k)
+		if n, err := strconv.Atoi(v); err == nil {
+			xh[k] = n
+		} else if k == "uplinkChunkSize" && strings.Contains(v, "-") {
+			xh[k] = v
+		}
+	}
+	for _, k := range xhttpBoolParams {
+		if v := p.Get(k); v != "" {
+			xh[k] = v == "true" || v == "1"
+		}
+	}
+	for legacy := range xhttpLegacyAliases {
+		if _, inExtra := xh[legacy]; !inExtra {
+			if v := p.Get(legacy); v != "" {
+				xh[legacy] = v
+			}
+		}
+	}
 }
 
 func vmessIdentity(j map[string]any) string {
@@ -272,7 +437,7 @@ func vmessIdentity(j map[string]any) string {
 // --- vless / trojan (URL forms) ---
 
 func parseVless(link string) (*ParseResult, error) {
-	u, err := url.Parse(link)
+	u, remark, err := parseShareURL(link)
 	if err != nil {
 		return nil, err
 	}
@@ -283,10 +448,7 @@ func parseVless(link string) (*ParseResult, error) {
 	host := u.Hostname()
 	port := defaultPort(u.Port(), 443)
 	params := u.Query()
-	network := params.Get("type")
-	if network == "" {
-		network = "tcp"
-	}
+	network := common.CanonicalTransport(firstNonEmpty(params.Get("type"), "tcp"))
 	security := params.Get("security")
 	if security == "" {
 		security = "none"
@@ -300,7 +462,7 @@ func parseVless(link string) (*ParseResult, error) {
 
 	ob := Outbound{
 		"protocol": u.Scheme,
-		"tag":      decodeHash(u.Fragment),
+		"tag":      remark,
 		"settings": map[string]any{
 			"address":    host,
 			"port":       port,
@@ -314,7 +476,7 @@ func parseVless(link string) (*ParseResult, error) {
 }
 
 func parseTrojan(link string) (*ParseResult, error) {
-	u, err := url.Parse(link)
+	u, remark, err := parseShareURL(link)
 	if err != nil {
 		return nil, err
 	}
@@ -325,10 +487,7 @@ func parseTrojan(link string) (*ParseResult, error) {
 	host := u.Hostname()
 	port := defaultPort(u.Port(), 443)
 	params := u.Query()
-	network := params.Get("type")
-	if network == "" {
-		network = "tcp"
-	}
+	network := common.CanonicalTransport(firstNonEmpty(params.Get("type"), "tcp"))
 	security := params.Get("security")
 	if security == "" {
 		security = "tls"
@@ -341,13 +500,9 @@ func parseTrojan(link string) (*ParseResult, error) {
 	identity := "trojan:" + u.Scheme + "://" + pw + "@" + host + ":" + strconv.Itoa(port) + "?" + canonicalQuery(params)
 
 	ob := Outbound{
-		"protocol": "trojan",
-		"tag":      decodeHash(u.Fragment),
-		"settings": map[string]any{
-			"servers": []any{
-				map[string]any{"address": host, "port": port, "password": pw},
-			},
-		},
+		"protocol":       "trojan",
+		"tag":            remark,
+		"settings":       map[string]any{"address": host, "port": port, "password": pw},
 		"streamSettings": stream,
 	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
@@ -361,11 +516,8 @@ func parseShadowsocks(link string) (*ParseResult, error) {
 	//   ss://base64(method:pass@host:port)#remark
 	// Query may carry Xray-native stream params (type/security/sni/alpn/fp)
 	// emitted by genShadowsocksLink — preserve them like trojan/vless.
-	remark := ""
-	if i := strings.Index(link, "#"); i >= 0 {
-		remark, _ = url.QueryUnescape(link[i+1:])
-		link = link[:i]
-	}
+	link, fragment, _ := strings.Cut(link, "#")
+	remark := decodeHash(fragment)
 	rawQuery := ""
 	if i := strings.Index(link, "?"); i >= 0 {
 		rawQuery = link[i+1:]
@@ -373,30 +525,20 @@ func parseShadowsocks(link string) (*ParseResult, error) {
 	}
 	params, _ := url.ParseQuery(rawQuery)
 	core := strings.TrimPrefix(link, "ss://")
-	at := strings.Index(core, "@")
-	var host, method, pass string
-	var port int
+	at := strings.LastIndex(core, "@")
+	var hostPort, method, pass string
 	if at >= 0 {
 		// modern
 		userB64 := core[:at]
-		hp := strings.TrimRight(core[at+1:], "/")
+		hostPort = strings.TrimRight(core[at+1:], "/")
 		userInfo, err := base64DecodeFlexible(userB64)
 		if err != nil {
-			// SIP022 (2022-blake3-*) userinfo is percent-encoded, not base64.
-			if dec, uerr := url.QueryUnescape(userB64); uerr == nil {
+			// SIP022 (2022-blake3-*) userinfo is percent-encoded, not base64; a "+" in it is a plus.
+			if dec, uerr := url.PathUnescape(userB64); uerr == nil {
 				userInfo = dec
 			} else {
 				userInfo = userB64 // not b64, rare
 			}
-		}
-		colon := strings.LastIndex(hp, ":")
-		if colon < 0 {
-			return nil, fmt.Errorf("bad ss host:port")
-		}
-		host = hp[:colon]
-		port, err = strconv.Atoi(hp[colon+1:])
-		if err != nil {
-			return nil, fmt.Errorf("bad ss port %q: %w", hp[colon+1:], err)
 		}
 		method, pass = splitMethodPass(userInfo)
 	} else {
@@ -405,31 +547,25 @@ func parseShadowsocks(link string) (*ParseResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		at = strings.Index(dec, "@")
+		// The password is plain text here and may hold an "@"; the host cannot.
+		at = strings.LastIndex(dec, "@")
 		if at < 0 {
 			return nil, fmt.Errorf("bad legacy ss")
 		}
-		userInfo := dec[:at]
-		hp := dec[at+1:]
-		colon := strings.LastIndex(hp, ":")
-		if colon < 0 {
-			return nil, fmt.Errorf("bad legacy ss hp")
-		}
-		host = hp[:colon]
-		port, err = strconv.Atoi(hp[colon+1:])
-		if err != nil {
-			return nil, fmt.Errorf("bad legacy ss port %q: %w", hp[colon+1:], err)
-		}
-		method, pass = splitMethodPass(userInfo)
+		hostPort = dec[at+1:]
+		method, pass = splitMethodPass(dec[:at])
 	}
-	identity := "ss:" + method + ":" + pass + "@" + host + ":" + strconv.Itoa(port)
+	host, port, err := ssHostPort(hostPort)
+	if err != nil {
+		return nil, err
+	}
+	// Stored subscription tags are keyed by the host as written, IPv6 brackets included.
+	writtenHost := hostPort[:strings.LastIndex(hostPort, ":")]
+	identity := "ss:" + method + ":" + pass + "@" + writtenHost + ":" + strconv.Itoa(port)
 	// The panel and v2rayN express shadowsocks tcp/http obfuscation only as the
 	// SIP002 plugin, so it has to become the header it stands for.
 	applyObfsLocalPlugin(params, rawQuery)
-	network := params.Get("type")
-	if network == "" {
-		network = "tcp"
-	}
+	network := common.CanonicalTransport(firstNonEmpty(params.Get("type"), "tcp"))
 	security := params.Get("security")
 	if security == "" {
 		security = "none"
@@ -439,13 +575,9 @@ func parseShadowsocks(link string) (*ParseResult, error) {
 	applySecurity(stream, params)
 	applyFinalMask(stream, params)
 	ob := Outbound{
-		"protocol": "shadowsocks",
-		"tag":      remark,
-		"settings": map[string]any{
-			"servers": []any{
-				map[string]any{"address": host, "port": port, "password": pass, "method": method},
-			},
-		},
+		"protocol":       "shadowsocks",
+		"tag":            remark,
+		"settings":       map[string]any{"address": host, "port": port, "password": pass, "method": method},
 		"streamSettings": stream,
 	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
@@ -510,17 +642,25 @@ func rawQueryPlugin(rawQuery string) string {
 // --- hysteria2 ---
 
 func parseHysteria2(link string) (*ParseResult, error) {
-	u, err := url.Parse(link)
+	link, hopPorts := cutHysteria2HopPorts(link)
+	u, remark, err := parseShareURL(link)
 	if err != nil {
 		return nil, err
 	}
 	if u.Scheme != "hysteria2" && u.Scheme != "hy2" {
 		return nil, fmt.Errorf("not hysteria2")
 	}
+	// Userpass auth arrives as user:pass; apernet/hysteria parseURI joins the halves back.
 	auth := u.User.Username()
+	if password, ok := u.User.Password(); ok {
+		auth += ":" + password
+	}
 	host := u.Hostname()
 	port := defaultPort(u.Port(), 443)
 	params := u.Query()
+	if hopPorts != "" && params.Get("mport") == "" {
+		params.Set("mport", hopPorts)
+	}
 
 	hysteria := map[string]any{
 		"version":        2,
@@ -532,19 +672,22 @@ func parseHysteria2(link string) (*ParseResult, error) {
 		network = "hytcp"
 		setLaneShare(hysteria, params.Get("lanePassword"), params.Get("lanePorts"))
 	}
+	tls := map[string]any{
+		"serverName":           params.Get("sni"),
+		"alpn":                 splitCommaOrDefault(params.Get("alpn"), []string{"h3"}),
+		"fingerprint":          params.Get("fp"),
+		"echConfigList":        params.Get("ech"),
+		"verifyPeerCertByName": params.Get("vcn"),
+		"pinnedPeerCertSha256": params.Get("pinSHA256"),
+	}
+	if params.Get("insecure") == "1" {
+		tls["allowInsecure"] = true
+	}
 	stream := map[string]any{
 		"network":            network,
 		"security":           "tls",
 		network + "Settings": hysteria,
-		"tlsSettings": map[string]any{
-			"serverName":           params.Get("sni"),
-			"alpn":                 splitCommaOrDefault(params.Get("alpn"), []string{"h3"}),
-			"fingerprint":          params.Get("fp"),
-			"echConfigList":        params.Get("ech"),
-			"verifyPeerCertByName": params.Get("vcn"),
-			"pinnedPeerCertSha256": params.Get("pinSHA256"),
-			"allowInsecure":        params.Get("insecure") == "1",
-		},
+		"tlsSettings":        tls,
 	}
 	applyFinalMask(stream, params)
 	applyHysteria2Obfs(stream, params)
@@ -554,30 +697,69 @@ func parseHysteria2(link string) (*ParseResult, error) {
 
 	ob := Outbound{
 		"protocol":       "hysteria",
-		"tag":            decodeHash(u.Fragment),
+		"tag":            remark,
 		"settings":       map[string]any{"address": host, "port": port, "version": 2},
 		"streamSettings": stream,
 	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
 }
 
+// cutHysteria2HopPorts reduces a multi-port authority ("host:123,5000-6000") to its first port and
+// returns the list. Anything else, a malformed list included, is left for url.Parse to judge.
+func cutHysteria2HopPorts(link string) (string, string) {
+	start := strings.Index(link, "://") + len("://")
+	end := len(link)
+	if i := strings.IndexAny(link[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	hostStart := start + strings.LastIndex(link[start:end], "@") + 1
+	colon := strings.LastIndex(link[hostStart:end], ":")
+	if colon < 0 {
+		return link, ""
+	}
+	portStart := hostStart + colon + 1
+	ports := link[portStart:end]
+	if !strings.ContainsAny(ports, ",-") {
+		return link, ""
+	}
+	parts := strings.Split(ports, ",")
+	for i, part := range parts {
+		from, to, isRange := strings.Cut(part, "-")
+		if !isRange {
+			to = from
+		}
+		lo, loErr := strconv.ParseUint(from, 10, 16)
+		hi, hiErr := strconv.ParseUint(to, 10, 16)
+		if loErr != nil || hiErr != nil || lo == 0 || hi == 0 {
+			return link, ""
+		}
+		// Hysteria swaps a reversed range; the core would read it as no ports at all.
+		if lo > hi {
+			parts[i] = to + "-" + from
+		}
+	}
+	ports = strings.Join(parts, ",")
+	first := ports[:strings.IndexAny(ports, ",-")]
+	return link[:portStart] + first + link[end:], ports
+}
+
 // --- wireguard ---
 
 func parseWireguard(link string) (*ParseResult, error) {
-	u, err := url.Parse(link)
+	u, remark, err := parseShareURL(escapeUserinfoSlashes(link))
 	if err != nil {
 		return nil, err
 	}
 	if u.Scheme != "wireguard" && u.Scheme != "wg" {
 		return nil, fmt.Errorf("not wireguard")
 	}
-	secret, _ := url.QueryUnescape(u.User.Username())
+	secret := u.User.Username()
 	params := u.Query()
 	host := u.Hostname()
 	portStr := u.Port()
 	endpoint := host
 	if portStr != "" {
-		endpoint = host + ":" + portStr
+		endpoint = net.JoinHostPort(host, portStr)
 	}
 
 	addrRaw := firstParam(params, "address", "ip")
@@ -592,11 +774,11 @@ func parseWireguard(link string) (*ParseResult, error) {
 	}
 
 	peer := map[string]any{
-		"publicKey":  firstParam(params, "publickey", "publicKey", "public_key", "peerPublicKey"),
+		"publicKey":  keyParam(params, "publickey", "publicKey", "public_key", "peerPublicKey"),
 		"endpoint":   endpoint,
 		"allowedIPs": allowed,
 	}
-	if psk := firstParam(params, "presharedkey", "preshared_key", "pre-shared-key", "psk"); psk != "" {
+	if psk := keyParam(params, "presharedkey", "preshared_key", "pre-shared-key", "psk"); psk != "" {
 		peer["preSharedKey"] = psk
 	}
 	if ka := firstParam(params, "keepalive", "persistentkeepalive", "persistent_keepalive"); ka != "" {
@@ -615,6 +797,9 @@ func parseWireguard(link string) (*ParseResult, error) {
 			settings["mtu"] = n
 		}
 	}
+	if dns := BareIPs(params.Get("dns")); len(dns) > 0 {
+		settings["remoteDNS"] = dns
+	}
 	if res := params.Get("reserved"); res != "" {
 		parts := splitComma(res)
 		var iv []int
@@ -632,10 +817,206 @@ func parseWireguard(link string) (*ParseResult, error) {
 
 	ob := Outbound{
 		"protocol": "wireguard",
-		"tag":      decodeHash(u.Fragment),
+		"tag":      remark,
 		"settings": settings,
 	}
+	// The core dials the peer through streamSettings.finalmask (proxy/wireguard/client.go).
+	stream := map[string]any{}
+	applyFinalMask(stream, params)
+	if len(stream) > 0 {
+		ob["streamSettings"] = stream
+	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
+}
+
+// escapeUserinfoSlashes keeps a base64 private key pasted unescaped in the userinfo:
+// url.Parse ends the authority at the first "/" and would dial a host named after the key.
+func escapeUserinfoSlashes(link string) string {
+	start := strings.Index(link, "://") + len("://")
+	end := len(link)
+	if i := strings.IndexAny(link[start:], "?#"); i >= 0 {
+		end = start + i
+	}
+	at := strings.LastIndex(link[start:end], "@")
+	if at < 0 {
+		return link
+	}
+	return link[:start] + strings.ReplaceAll(link[start:start+at], "/", "%2F") + link[start+at:]
+}
+
+// keyParam reads a base64 key: it never holds a space, so one is a "+" the link left unescaped.
+func keyParam(p url.Values, keys ...string) string {
+	return strings.ReplaceAll(firstParam(p, keys...), " ", "+")
+}
+
+// --- amneziawg (vpn://) ---
+
+// maxAmneziaVPNPayload bounds the inflated AmneziaVPN key; a real one is a few KiB.
+const maxAmneziaVPNPayload = 1 << 20
+
+// maxSubscriptionInflatedBytes bounds the vpn:// bytes one subscription inflates: without it
+// 2000 links at the per-key cap would expand an 8 MiB body to 2 GB.
+const maxSubscriptionInflatedBytes = 8 << 20
+
+// parseAmneziaVPN reads a vpn:// link: 3x-ui writes base64url(.conf text), the AmneziaVPN
+// app base64url(qCompress(JSON)) with the .conf in containers[].awg.last_config.
+func parseAmneziaVPN(link string, inflateBudget *int) (*ParseResult, error) {
+	payload, err := base64DecodeFlexible(strings.TrimPrefix(link, "vpn://"))
+	if err != nil {
+		return nil, err
+	}
+	conf, description := payload, ""
+	if len(payload) > 6 && payload[4] == 0x78 {
+		if conf, description, err = amneziaVPNKeyConf([]byte(payload[4:]), inflateBudget); err != nil {
+			return nil, err
+		}
+	}
+	return amneziaWGOutboundFromConf(conf, description)
+}
+
+func amneziaVPNKeyConf(zlibData []byte, inflateBudget *int) (conf, description string, err error) {
+	limit := maxAmneziaVPNPayload
+	if inflateBudget != nil {
+		limit = min(limit, *inflateBudget)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(zlibData))
+	if err != nil {
+		return "", "", err
+	}
+	defer zr.Close()
+	raw, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) > limit {
+		return "", "", fmt.Errorf("amneziavpn key exceeds the %d bytes left to inflate", limit)
+	}
+	if inflateBudget != nil {
+		*inflateBudget -= len(raw)
+	}
+	var key struct {
+		Description string `json:"description"`
+		Containers  []struct {
+			Awg *struct {
+				LastConfig string `json:"last_config"`
+			} `json:"awg"`
+		} `json:"containers"`
+	}
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return "", "", err
+	}
+	for _, c := range key.Containers {
+		if c.Awg == nil || c.Awg.LastConfig == "" {
+			continue
+		}
+		var last struct {
+			Config string `json:"config"`
+		}
+		if err := json.Unmarshal([]byte(c.Awg.LastConfig), &last); err != nil {
+			return "", "", err
+		}
+		if last.Config != "" {
+			return last.Config, key.Description, nil
+		}
+	}
+	return "", "", fmt.Errorf("amneziavpn key has no amneziawg container")
+}
+
+// amneziaWGConfInts are the .conf keys the outbound stores as numbers.
+var amneziaWGConfInts = map[string]string{
+	"mtu": "mtu", "jc": "jc", "jmin": "jmin", "jmax": "jmax",
+	"s1": "s1", "s2": "s2", "s3": "s3", "s4": "s4",
+}
+
+var amneziaWGConfStrings = map[string]string{
+	"h1": "h1", "h2": "h2", "h3": "h3", "h4": "h4",
+	"i1": "i1", "i2": "i2", "i3": "i3", "i4": "i4", "i5": "i5",
+	"headerprotectionkey": "headerProtectionKey", "contentpaddingaddition": "contentPaddingAddition",
+	"rekeyaftertime": "rekeyAfterTime", "rekeytimeout": "rekeyTimeout", "rejectaftertime": "rejectAfterTime",
+	"keepalivetimeout": "keepaliveTimeout", "maxhandshakeattempts": "maxHandshakeAttempts",
+}
+
+// amneziaWGOutboundFromConf keeps only known keys, so wg-quick hooks (PostUp...) never survive.
+func amneziaWGOutboundFromConf(conf, fallbackTag string) (*ParseResult, error) {
+	settings := map[string]any{"randomTrailers": false, "disableCookies": false}
+	// An absent line means 0 to the device; written out, so the panel form does not fill its own defaults.
+	for _, f := range amneziaWGConfInts {
+		settings[f] = 0
+	}
+	peer := map[string]any{"allowedIPs": []string{"0.0.0.0/0", "::/0"}}
+	tag := ""
+	for line := range strings.SplitSeq(conf, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "#"); ok {
+			if tag == "" {
+				tag = strings.TrimSpace(rest)
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key, v := strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+		if f, ok := amneziaWGConfInts[key]; ok {
+			if n, err := strconv.ParseUint(v, 10, 31); err == nil {
+				settings[f] = int(n)
+			}
+			continue
+		}
+		if f, ok := amneziaWGConfStrings[key]; ok {
+			settings[f] = v
+			continue
+		}
+		switch key {
+		case "privatekey":
+			settings["secretKey"] = v
+		case "address":
+			settings["address"] = splitComma(v)
+		case "dns":
+			if dns := splitComma(v); len(dns) > 0 {
+				settings["dns"] = dns[0]
+			}
+		case "randomtrailers":
+			settings["randomTrailers"] = awgConfBool(v)
+		case "disablecookies":
+			settings["disableCookies"] = awgConfBool(v)
+		case "publickey":
+			peer["publicKey"] = v
+		case "presharedkey":
+			peer["presharedKey"] = v
+		case "allowedips":
+			peer["allowedIPs"] = splitComma(v)
+		case "endpoint":
+			peer["endpoint"] = v
+		case "persistentkeepalive":
+			// The outbound holds one interval; a ranged "20-30" keeps its lower bound so NAT refresh survives.
+			lo, _, _ := strings.Cut(v, "-")
+			if n, err := strconv.Atoi(strings.TrimSpace(lo)); err == nil {
+				peer["keepAlive"] = n
+			}
+		}
+	}
+	if settings["secretKey"] == nil || peer["publicKey"] == nil || peer["endpoint"] == nil {
+		return nil, fmt.Errorf("amneziawg config lacks PrivateKey, PublicKey or Endpoint")
+	}
+	settings["peers"] = []any{peer}
+	if tag == "" {
+		tag = fallbackTag
+	}
+	ob := Outbound{"protocol": "amneziawg", "tag": tag, "settings": settings}
+	// The private key tells apart clients of one server, as in the WireGuard identity.
+	identity := fmt.Sprintf("amneziawg:%s:%s@%s", settings["secretKey"], peer["publicKey"], peer["endpoint"])
+	return &ParseResult{Outbound: ob, Identity: identity}, nil
+}
+
+// awgConfBool reads a .conf boolean as awg-tools' parse_bool does: "on"/"off" in any case, or
+// a decimal number that is on when non-zero. Values parse_bool refuses stay off.
+func awgConfBool(v string) bool {
+	if strings.EqualFold(v, "on") {
+		return true
+	}
+	return v != "" && strings.Trim(v, "0123456789") == "" && strings.Trim(v, "0") != ""
 }
 
 // --- helpers ---
@@ -704,7 +1085,6 @@ func buildStream(network, security string) map[string]any {
 		stream["tlsSettings"] = map[string]any{
 			"serverName": "", "alpn": []any{}, "fingerprint": "",
 			"echConfigList": "", "verifyPeerCertByName": "", "pinnedPeerCertSha256": "",
-			"allowInsecure": false,
 		}
 	case "reality":
 		stream["realitySettings"] = map[string]any{
@@ -754,14 +1134,15 @@ func applyTransport(stream map[string]any, p url.Values) {
 		if extra := p.Get("extra"); extra != "" {
 			var parsed map[string]any
 			if err := json.Unmarshal([]byte(extra), &parsed); err == nil {
+				// SplitHTTPConfig.Build in xray-core takes host, path and mode from outside extra.
+				delete(parsed, "host")
+				delete(parsed, "path")
+				delete(parsed, "mode")
 				maps.Copy(xh, parsed)
 			}
 		}
-		for _, k := range []string{"xPaddingBytes", "scMaxEachPostBytes", "scMinPostsIntervalMs", "uplinkChunkSize"} {
-			if v := p.Get(k); v != "" {
-				xh[k] = v
-			}
-		}
+		applyXhttpParams(xh, p)
+		renameLegacyXhttpKeys(xh)
 	case "quic", "quictcp":
 		setQuic(stream, net+"Settings", p.Get("quicSecurity"), p.Get("key"), p.Get("headerType"))
 		if net == "quictcp" {
@@ -780,19 +1161,27 @@ func applyTransport(stream map[string]any, p url.Values) {
 		}
 	case "tcp":
 		if p.Get("headerType") == "http" || p.Get("type") == "http" {
-			stream["tcpSettings"] = map[string]any{
-				"header": map[string]any{
-					"type": "http",
-					"request": map[string]any{
-						"version": "1.1",
-						"method":  "GET",
-						"path":    splitComma(path),
-						"headers": map[string]any{"Host": splitComma(host)},
-					},
-				},
-			}
+			stream["tcpSettings"] = tcpHTTPSettings(host, path)
 		}
 	}
+}
+
+// tcpHTTPSettings builds the tcp HTTP camouflage from a link's comma-separated hosts and paths,
+// leaving out a Host header the link does not name rather than sending it as null.
+func tcpHTTPSettings(host, path string) map[string]any {
+	headers := map[string]any{}
+	if hosts := splitComma(host); len(hosts) > 0 {
+		headers["Host"] = hosts
+	}
+	// No path is "/" to the core; written out, since the panel form wants at least one.
+	paths := splitComma(path)
+	if len(paths) == 0 {
+		paths = []string{"/"}
+	}
+	return map[string]any{"header": map[string]any{
+		"type":    "http",
+		"request": map[string]any{"version": "1.1", "method": "GET", "path": paths, "headers": headers},
+	}}
 }
 
 func applySecurity(stream map[string]any, p url.Values) {
@@ -808,7 +1197,12 @@ func applySecurity(stream map[string]any, p url.Values) {
 		tls["echConfigList"] = p.Get("ech")
 		tls["verifyPeerCertByName"] = p.Get("vcn")
 		tls["pinnedPeerCertSha256"] = p.Get("pcs")
-		tls["allowInsecure"] = p.Get("allowInsecure") == "1"
+		if p.Get("allowInsecure") == "1" {
+			tls["allowInsecure"] = true
+		}
+		if cs := p.Get("cs"); cs != "" {
+			tls["cipherSuites"] = cs
+		}
 	case "reality":
 		re := stream["realitySettings"].(map[string]any)
 		re["serverName"] = p.Get("sni")
@@ -822,14 +1216,18 @@ func applySecurity(stream map[string]any, p url.Values) {
 
 func applyFinalMask(stream map[string]any, p url.Values) {
 	if fm := p.Get("fm"); fm != "" {
-		var parsed any
-		if json.Unmarshal([]byte(fm), &parsed) == nil {
+		// Anything but an object would make the core refuse its whole config.
+		var parsed map[string]any
+		if json.Unmarshal([]byte(fm), &parsed) == nil && parsed != nil {
 			sanitizeFinalMaskQuicParams(parsed)
 			maskcompat.UpgradeLegacyXdns(parsed)
+			maskcompat.UpgradeLegacyUDPHop(parsed)
+			maskcompat.NormalizeSocketMask(parsed)
 			stream["finalmask"] = parsed
 		}
 	}
 	applyMkcpLegacyFromShare(stream, p)
+	streamcompat.ReplaceRefusedValues(stream)
 }
 
 // mKCP bounds mirror xray-core's KCPConfig.Build checks (a value outside them fails
@@ -1145,11 +1543,23 @@ func canonicalQuery(p url.Values) string {
 	return strings.Join(parts, "&")
 }
 
+// parseShareURL cuts the remark off first (url.Parse refuses a bare "%" in it) and drops the
+// url.Error wrapper, which would quote the link, credentials included, into replies and logs.
+func parseShareURL(link string) (*url.URL, string, error) {
+	rest, fragment, _ := strings.Cut(link, "#")
+	u, err := url.Parse(rest)
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		err = urlErr.Err
+	}
+	return u, decodeHash(fragment), err
+}
+
+// decodeHash path-unescapes a remark, since a "+" in a fragment is a plus, not a space.
 func decodeHash(h string) string {
 	if h == "" {
 		return ""
 	}
-	if dec, err := url.QueryUnescape(h); err == nil {
+	if dec, err := url.PathUnescape(h); err == nil {
 		return dec
 	}
 	return h
@@ -1164,6 +1574,30 @@ func defaultPort(p string, def int) int {
 		return def
 	}
 	return n
+}
+
+// ssHostPort reads a shadowsocks host:port with the url.Parse rules every other scheme's
+// authority gets: neither shadowsocks link form can be parsed as a URL as a whole.
+func ssHostPort(hp string) (string, int, error) {
+	// url.Parse would take anything past the port as a path, query or fragment and drop it.
+	if strings.ContainsAny(hp, "/?#@") {
+		return "", 0, fmt.Errorf("bad ss host:port %q", hp)
+	}
+	u, err := url.Parse("//" + hp)
+	if err != nil {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			err = urlErr.Err
+		}
+		return "", 0, fmt.Errorf("bad ss host:port: %w", err)
+	}
+	if u.Hostname() == "" || u.Port() == "" {
+		return "", 0, fmt.Errorf("bad ss host:port")
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("bad ss port %q", u.Port())
+	}
+	return u.Hostname(), port, nil
 }
 
 func num(v any) int {
@@ -1218,6 +1652,15 @@ func splitComma(s string) []string {
 	return out
 }
 
+// BareIPs keeps the plain IP addresses of a comma-separated DNS list: a WireGuard
+// outbound's remoteDNS takes nothing else.
+func BareIPs(list string) []string {
+	return slices.DeleteFunc(splitComma(list), func(server string) bool {
+		addr, err := netip.ParseAddr(server)
+		return err != nil || addr.Zone() != ""
+	})
+}
+
 func splitCommaOrDefault(s string, def []string) []string {
 	if s == "" {
 		return def
@@ -1248,6 +1691,8 @@ func base64DecodeFlexible(s string) (string, error) {
 // replacing every other run of characters with a single dash.
 var slugRe = regexp.MustCompile(`[^\p{L}\p{N}]+`)
 
+const maxSlugRunes = 64
+
 func SlugRemark(remark string) string {
 	s := strings.ToLower(strings.TrimSpace(remark))
 	s = slugRe.ReplaceAllString(s, "-")
@@ -1258,6 +1703,10 @@ func SlugRemark(remark string) string {
 	// collapse runs of dashes
 	for strings.Contains(s, "--") {
 		s = strings.ReplaceAll(s, "--", "-")
+	}
+	// The tag names Xray counters, a traffic row and the config; a link author picks the remark.
+	if r := []rune(s); len(r) > maxSlugRunes {
+		s = strings.TrimRight(string(r[:maxSlugRunes]), "-")
 	}
 	return s
 }

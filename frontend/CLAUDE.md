@@ -33,14 +33,17 @@ The `@` import alias maps to `src/`.
 - Function components + hooks only; no class components.
 - Comments in committed TS/TSX: 2 lines MAX per comment block, spent on the
   *why* a name cannot hold (same rule as root CLAUDE.md). HTML comments are fine.
-- TS strict; oxlint's `typescript/no-explicit-any` is an error. Build forms with `useZodForm` +
-  `FormField` from `@/components/form/rhf` (wrap the tree in `FormProvider`);
-  validate through the `zodResolver` or per-field
+- TS strict; oxlint's `typescript/no-explicit-any` is an error. Build forms with React Hook
+  Form's `useForm` + `FormField` from `@/components/form/rhf` (wrap the tree in
+  `FormProvider`) and validate each field with
   `rules={{ validate: rhfZodValidate(Schema.shape.field) }}` — messages are Zod
-  issue keys resolved via `t()`, never inline `z.string()`. AntD `<Form>` stays
+  issue keys resolved via `t()`, never inline `z.string()`. A whole-form
+  `zodResolver` is only for a form that submits one schema. AntD `<Form>` stays
   only as a layout wrapper. Complex shared config editors (FinalMask / Sniffing /
   Sockopt) remain AntD-`Form` islands wrapped as value/onChange adapters in
-  `src/lib/xray/forms/fields/`, bound via a `Controller`.
+  `src/lib/xray/forms/fields/`: build one on `FormIsland`, which reloads it when
+  the JSON tab changes its value. Bind it with `<FormField noStyle>` when that key
+  can leave the form; a bare `Controller` then falls back to its first value.
 - New `g.POST`/`g.GET` route => add it to `src/pages/api-docs/endpoints.ts`,
   then `npm run gen`.
 - i18n strings live in `internal/web/translation/<locale>.json`, NOT under
@@ -54,8 +57,10 @@ The `@` import alias maps to `src/`.
 
 ## Adding a panel route
 1. `src/pages/<page>/<Page>.tsx` (kebab folder, PascalCase component).
-2. Register in `src/routes.tsx` under `/panel` (lazy import).
-3. Add a sidebar link in `src/layouts/AppSidebar.tsx` if it needs nav.
+2. Add it to `src/routes/panelRoutes.tsx`. The router, the sidebar, the page
+   title and the command palette all read that one list;
+   `src/test/navigation-contract.test.tsx` holds it to the router and to the
+   translation bundle.
 Only standalone bundles (login/subpage) need a new `.html` + `src/entries/*` +
 `rollupOptions.input` (in `vite.config.js`) + a Go controller route.
 
@@ -65,8 +70,11 @@ Only standalone bundles (login/subpage) need a new `.html` + `src/entries/*` +
 - `npm run gen` = `gen:zod` (Go → `src/generated/`) + `gen:api`
   (`build-openapi.mjs` → `public/openapi.json`).
 - `npm run storybook` (workbench on :6006) / `npm run build-storybook` (CI
-  compile-checks every story). Reusable `src/components/` get a co-located
-  `<Component>.stories.tsx` with `tags: ['autodocs']`; document props via
-  `argTypes` / `parameters.docs` string metadata, never JSDoc.
+  compile-checks every story, `npm run test` runs each one in Chromium).
+- Write a story (co-located `<Component>.stories.tsx`) only for behaviour that
+  needs a real browser: layout/overflow, sticky/scroll, focus/keyboard, RTL,
+  mobile width. Assert it in a `play` function. Everything else gets a jsdom test
+  in `src/test/`; never add a story that only renders. Existing render-only
+  stories stay: do not delete one that is the component's only check.
 - After `npm run build`, RESTART `go run .` (see the XUI_DEBUG gotcha in root
   CLAUDE.md) before checking the panel.

@@ -5,7 +5,11 @@ import (
 	"strings"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/wirecodec"
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/wirecodec/nodepb"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/middleware"
+	"github.com/GFW-knocker/3x-ui/v3/internal/web/runtime"
+	"github.com/GFW-knocker/3x-ui/v3/internal/web/service"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/service/panel"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/service/tgbot"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/session"
@@ -23,6 +27,7 @@ type APIController struct {
 	settingController     *SettingController
 	xraySettingController *XraySettingController
 	userService           panel.UserService
+	settingService        service.SettingService
 	apiTokenService       panel.ApiTokenService
 	Tgbot                 tgbot.Tgbot
 }
@@ -34,31 +39,42 @@ func NewAPIController(g *gin.RouterGroup) *APIController {
 	return a
 }
 
+func (a *APIController) LastStatus() *service.Status {
+	return a.serverController.serverService.LastStatus()
+}
+
 func (a *APIController) checkAPIAuth(c *gin.Context) {
-	// A verified client certificate (a completed mTLS handshake) authenticates
-	// the caller, equivalent to a valid bearer token. api_authed must be set so
-	// the CSRF middleware lets cert-authed mutations through.
-	if c.Request.TLS != nil && len(c.Request.TLS.VerifiedChains) > 0 {
+	setAuthenticated := func(scope string) {
 		if u, err := a.userService.GetFirstUser(); err == nil {
 			session.SetAPIAuthUser(c, u)
 		}
 		c.Set("api_authed", true)
-		c.Set("api_token_scope", model.ApiScopeNodeSync)
+		c.Set("api_token_scope", scope)
+	}
+	matchedScope := ""
+	if after, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
+		if row, matched := a.apiTokenService.MatchToken(after); matched {
+			matchedScope = row.Scope
+			if isMovePeerScope(row.Scope) && strings.Contains(c.FullPath(), runtime.InboundMovePeerPath+"/") {
+				c.Set(inboundMoveCredentialKey, moveBearerFingerprint(after))
+			}
+		}
+	}
+	// Verified mTLS keeps its historical node-sync identity. Only an explicit
+	// node-admin bearer elevates it to panel-administration authority.
+	if c.Request.TLS != nil && len(c.Request.TLS.VerifiedChains) > 0 {
+		scope := model.ApiScopeNodeSync
+		if matchedScope == model.ApiScopeNodeAdmin {
+			scope = model.ApiScopeNodeAdmin
+		}
+		setAuthenticated(scope)
 		c.Next()
 		return
 	}
-	auth := c.GetHeader("Authorization")
-	if after, ok := strings.CutPrefix(auth, "Bearer "); ok {
-		tok := after
-		if row, ok := a.apiTokenService.MatchToken(tok); ok {
-			if u, err := a.userService.GetFirstUser(); err == nil {
-				session.SetAPIAuthUser(c, u)
-			}
-			c.Set("api_authed", true)
-			c.Set("api_token_scope", row.Scope)
-			c.Next()
-			return
-		}
+	if matchedScope != "" {
+		setAuthenticated(matchedScope)
+		c.Next()
+		return
 	}
 	if !session.IsLogin(c) {
 		// A presented Bearer token is not an anonymous scan: return 401 so
@@ -81,6 +97,7 @@ var monitorScopeAllow = map[string]struct{}{
 	"/server/status":                              {},
 	"/server/cpuHistory/:bucket":                  {},
 	"/server/history/:metric/:bucket":             {},
+	"/server/overviewHistory/:bucket":             {},
 	"/server/xrayMetricsState":                    {},
 	"/server/xrayMetricsHistory/:metric/:bucket":  {},
 	"/server/xrayObservatory":                     {},
@@ -95,14 +112,21 @@ var monitorScopeAllow = map[string]struct{}{
 var nodeSyncScopeAllow = map[string]map[string]struct{}{
 	"/server/status":               {http.MethodGet: {}},
 	"/inbounds/list":               {http.MethodGet: {}},
+	"/inbounds/catalog":            {http.MethodGet: {}},
+	"/inbounds/trafficSnapshot":    {http.MethodGet: {}},
 	"/inbounds/add":                {http.MethodPost: {}},
 	"/inbounds/del/:id":            {http.MethodPost: {}},
 	"/inbounds/update/:id":         {http.MethodPost: {}},
+	"/inbounds/:id/guardedRemark":  {http.MethodPost: {}},
 	"/inbounds/:id/subSortIndex":   {http.MethodPost: {}},
 	"/clients/add":                 {http.MethodPost: {}},
 	"/clients/del/:email":          {http.MethodPost: {}},
+	"/clients/del":                 {http.MethodPost: {}, http.MethodDelete: {}},
+	"/clients/retireReplica":       {http.MethodPost: {}},
 	"/clients/:email/detach":       {http.MethodPost: {}},
 	"/clients/update/:email":       {http.MethodPost: {}},
+	"/clients/update":              {http.MethodPost: {}},
+	"/server/dropDepletedSessions": {http.MethodPost: {}},
 	"/server/restartXrayService":   {http.MethodPost: {}},
 	"/server/getWebCertFiles":      {http.MethodGet: {}},
 	"/server/descendants":          {http.MethodGet: {}},
@@ -120,7 +144,23 @@ var nodeSyncScopeAllow = map[string]map[string]struct{}{
 	"/hosts/list":                  {http.MethodGet: {}},
 }
 
-// enforceTokenScope applies explicit allowlists to monitor and node-sync tokens.
+var nodeAdminScopeAllow = map[string]map[string]struct{}{
+	"/inbounds/summary":     {http.MethodGet: {}},
+	"/server/updatePanel":   {http.MethodPost: {}},
+	"/setting/restartPanel": {http.MethodPost: {}},
+	"/xray/masterRouting":   {http.MethodPost: {}},
+}
+
+func scopeAllows(allow map[string]map[string]struct{}, path, method string) bool {
+	methods, exists := allow[path]
+	if !exists {
+		return false
+	}
+	_, exists = methods[method]
+	return exists
+}
+
+// enforceTokenScope applies explicit allowlists to restricted API tokens.
 // Admin tokens and session-login users retain their existing behavior.
 func (a *APIController) enforceTokenScope(c *gin.Context) {
 	scopeVal, ok := c.Get("api_token_scope")
@@ -134,12 +174,22 @@ func (a *APIController) enforceTokenScope(c *gin.Context) {
 		return
 	}
 	deny := func() {
+		if wantsProtobufResponse(c) {
+			writeProtoEnvelope(c, http.StatusForbidden, &nodepb.Envelope{
+				Success: false,
+				Msg:     "this API token is not permitted to access this endpoint",
+			})
+			c.Abort()
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 			"success": false,
 			"msg":     "this API token is not permitted to access this endpoint",
 		})
 	}
 	rel := relAPIPath(c.FullPath())
+	bindingProbe := rel == "/clients/get" && c.Request.Method == http.MethodGet &&
+		c.Request.URL.Query().Has("deleteBinding") && c.GetHeader(wirecodec.MasterPushHeader) == "1"
 	switch scope {
 	case model.ApiScopeMonitor:
 		if _, allowed := monitorScopeAllow[rel]; allowed && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) {
@@ -147,11 +197,14 @@ func (a *APIController) enforceTokenScope(c *gin.Context) {
 			return
 		}
 	case model.ApiScopeNodeSync:
-		if methods, allowed := nodeSyncScopeAllow[rel]; allowed {
-			if _, allowedMethod := methods[c.Request.Method]; allowedMethod {
-				c.Next()
-				return
-			}
+		if bindingProbe || scopeAllows(nodeSyncScopeAllow, rel, c.Request.Method) {
+			c.Next()
+			return
+		}
+	case model.ApiScopeNodeAdmin:
+		if bindingProbe || scopeAllows(nodeSyncScopeAllow, rel, c.Request.Method) || scopeAllows(nodeAdminScopeAllow, rel, c.Request.Method) {
+			c.Next()
+			return
 		}
 	default:
 		deny()
@@ -171,6 +224,7 @@ func relAPIPath(fullPath string) string {
 
 // initRouter sets up the API routes for inbounds, server, and other endpoints.
 func (a *APIController) initRouter(g *gin.RouterGroup) {
+	a.registerInboundMovePeerRoutes(g)
 	// Main API group
 	api := g.Group("/panel/api")
 	api.Use(a.checkAPIAuth)
@@ -178,7 +232,7 @@ func (a *APIController) initRouter(g *gin.RouterGroup) {
 	// Decode + verify the node config envelope (zstd + X-Config-Sha256) and
 	// advertise support, before CSRF/handlers read the body.
 	api.Use(middleware.ConfigEnvelopeMiddleware())
-	api.Use(middleware.CSRFMiddleware())
+	api.Use(middleware.CSRFMiddleware(getRemoteIp))
 
 	api.GET("/openapi.json", ServeOpenAPISpec)
 
@@ -197,6 +251,7 @@ func (a *APIController) initRouter(g *gin.RouterGroup) {
 	// Nodes API — multi-panel management
 	nodes := api.Group("/nodes")
 	a.nodeController = NewNodeController(nodes)
+	a.nodeController.localStatus = a.LastStatus
 
 	// Hosts API — per-inbound override endpoints for subscription links
 	hosts := api.Group("/hosts")

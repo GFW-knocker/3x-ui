@@ -24,7 +24,10 @@ describe('dropUnsupportedSecurity', () => {
 
   it('drops REALITY when the protocol cannot carry it', () => {
     const stream = { network: 'tcp', security: 'reality', realitySettings };
-    expect(dropUnsupportedSecurity('vmess', stream)).toEqual({ network: 'tcp', security: 'none' });
+    expect(dropUnsupportedSecurity('wireguard', stream)).toEqual({
+      network: 'tcp',
+      security: 'none',
+    });
   });
 
   it.each(['tcp', 'xhttp', 'grpc'])('keeps REALITY over %s', (network) => {

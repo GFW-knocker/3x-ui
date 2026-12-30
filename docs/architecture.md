@@ -31,7 +31,8 @@ inbounds exist — a dedicated child proxy binary:
 
 In contrast, **AmneziaWG** (`internal/amneziawgnet/`) and **TUIC v5** (`internal/tuic/`) run as
 **in-process native Go servers** without external child processes, bridging client traffic into
-Xray-core via loopback SOCKS5 relays.
+Xray-core via loopback relays: SOCKS5 for AmneziaWG, Trojan for TUIC, whose clients Xray can add
+and remove without closing the others' connections.
 
 Servers and processes, all launched from `main.go`:
 
@@ -144,12 +145,14 @@ node heartbeat every 5s, periodic traffic resets (hourly/daily/weekly/monthly). 
 │   │                           #   client_global_traffic.go). ⭐ Start here for data shape.
 │   ├── pia/                    # PIA WireGuard protocol client (auth, signed server list, /addKey)
 │   ├── eventbus/               # In-process pub/sub (buffered channel): outbound.down|up,
-│   │                           #   xray.crash, node.down|up, cpu.high, memory.high, login.attempt
+│   │                           #   xray.crash, node.down|up, cpu.high, memory.high, login.attempt,
+│   │                           #   client.traffic.high, sub.leak.detected
 │   ├── tunnelmonitor/          # Optional tunnel health probe (XUI_TUNNEL_HEALTH_* env vars):
 │   │                           #   HTTP probe (default Cloudflare trace); repeated failures
 │   │                           #   trigger an Xray restart hook. Independent of panel settings.
 │   ├── xray/                   # Xray-core integration (the proxy engine wrapper)
 │   │   ├── process.go          # Spawn/supervise the Xray child process (~750 lines)
+│   │   ├── leftover_core.go    # Stop the core a killed panel left running before a new one starts
 │   │   ├── api.go              # gRPC client to a running Xray (add/remove user, stats) (~800 lines)
 │   │   ├── hot_diff.go         # ⭐ Compute minimal live changes to avoid full restart (~500 lines)
 │   │   ├── config.go           # Xray config object model
@@ -231,7 +234,7 @@ node heartbeat every 5s, periodic traffic resets (hourly/daily/weekly/monthly). 
 │   │   ├── network/          # Custom net listeners (e.g. proxy-protocol aware)
 │   │   ├── session/          # Session/cookie helpers
 │   │   ├── websocket/        # WS hub implementation
-│   │   ├── locale/ + translation/  # i18n middleware + 13 locale JSON catalogs
+│   │   ├── locale/ + translation/  # i18n middleware + 14 locale JSON catalogs
 │   │   ├── entity/           # Shared request/response DTOs
 │   │   └── dist/             # ⚠️ Vite build output, embedded via go:embed (generated — do not hand-edit)
 │   │
@@ -319,6 +322,12 @@ Restart is debounced via an atomic "need restart" flag (`SetToNeedRestart` /
 **Key files:** `service/xray.go` (orchestration), `xray/hot_diff.go` (the diff algorithm),
 `xray/process.go` (process lifecycle), `xray/api.go` (gRPC calls), `xray/config.go` (config model).
 
+Inbound-list statistics read only UUID, email and subscription ID from `clients`, joined
+through `client_inbounds` in batches of up to 400 distinct inbound IDs. Full client records
+remain the source for Xray and subscriptions. Missing shared-client traffic is fetched by
+email, including rows owned by an inbound outside the requested list; enrichment preserves
+the stored traffic, lifecycle and last-online fields.
+
 ### 5.2 Runtime abstraction — Local vs Remote (multi-node) ⭐ most important
 
 A "node" (`model.Node`) is another 3x-ui instance this panel controls. Every state-changing
@@ -327,7 +336,7 @@ code_ works whether the target is the local Xray or a remote node.
 
 - **Interface:** `internal/web/runtime/runtime.go` — `Name`, `AddInbound`, `DelInbound`,
   `UpdateInbound`, `AddUser`, `RemoveUser`, `UpdateUser`, `DeleteUser`, `AddClient`,
-  `RestartXray`, `ResetClientTraffic`, `ResetInboundTraffic`, `ResetAllTraffics`.
+  `RestartXray`, `ResetClientTraffic`, `ResetInboundTraffic`.
 - **`Local`** (`local.go`): calls this box's Xray gRPC API directly.
 - **`Remote`** (`remote.go`): serializes the operation and sends it over HTTPS to the child
   node's API.
@@ -339,6 +348,32 @@ code_ works whether the target is the local Xray or a remote node.
 - **Dispatch:** `manager.go` → `Manager.RuntimeFor(nodeID *int)`; `nil` nodeID → `Local`,
   otherwise a cached/lazy-loaded `Remote`. `InvalidateNode(id)` drops a cached remote client.
 
+Bearer tokens use the narrowest scope that matches the caller's duties:
+
+| Scope        | Access                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------ |
+| `monitor`    | Read-only status, version, and metric endpoints.                                           |
+| `node-sync`  | Node configuration, inbound/client synchronization, traffic, and Xray.                     |
+| `node-admin` | All `node-sync` access plus panel update/restart and `POST /panel/api/xray/masterRouting`. |
+| `admin`      | Every panel API endpoint; intended for fully trusted automation.                           |
+
+`node-admin` remains a node synchronization identity when inbound rules are applied. This
+preserves the node-specific validation path while keeping software-update authority separate
+from ordinary `node-sync` credentials. On an mTLS connection, only a valid `node-admin` bearer
+elevates the request; other bearer scopes retain the historical mTLS `node-sync` behavior.
+Existing tokens retain their stored scope, and legacy tokens without one continue to migrate to
+`admin`.
+
+**Shared routing rules.** A master keeps one rule list (`nodeRoutingRules` setting) and a
+per-node choice (`nodes.shared_routing`). `job/node_routing_sync.go`, dispatched from the node
+traffic sync job, pushes the enabled rules through `Remote.PushRoutingRules` until the hash a node
+answers (`nodes.routing_hash`) equals the wanted one, retries a refusal every minute, verifies an
+in-sync node every five minutes, and pushes an empty list to a deselected node that still holds
+rules. The node (`service/master_routing.go`) accepts a list only when every target tag resolves
+locally and its own core accepts the rules, stores it per master GUID in `master_routings`, and
+`buildXrayConfig` merges it right after the stats rule and before the template's own rules,
+leaving out any rule whose outbound or balancer no longer exists on the node.
+
 **Node identity & attribution (the hard part).** Inbounds carry a `NodeID` _and_ an
 `OriginNodeGuid`. Because inbounds can be pushed across hops, the panel attributes traffic and
 online clients back to the originating panel using **stable GUIDs** rather than local IDs.
@@ -346,6 +381,39 @@ Relevant logic: `service/inbound_node.go` (`ReconcileNode`, `SetRemoteTraffic`, 
 `synthNodeGuid`, `panelGuid`) and `service/node.go` (`effectiveNodeGuid`, heartbeat, dirty
 tracking). Node "dirty" flags drive an **anti-entropy reconciliation** so an offline node's
 inbound edits converge once it reconnects.
+
+**Several masters on one node.** A full push carries a master's whole inbound, but a master that was
+away holds an old copy of what another one changed since. So the master keeps a base per inbound
+(`node_inbound_bases`: a digest per part and per client of what the node last had), and names in the
+push the parts and clients that differ from it (`runtime/inbound_base.go`). The node takes those and
+keeps its own version of the rest (`service/inbound_roster_merge.go`). A push without names, from an
+older master or without a base that holds (never delivered, node restored, moved), claims everything.
+
+**Which inbound of the node is which.** `node_inbound_links` keeps the id a node has for each copy. A node
+of this release tells when its database went back to a backup (`model.ConfigMark`), so until then the id alone
+decides, whatever else changed there (`id_holds`). For an older one, or after a restore, the id needs the tag,
+the listener or a shared client credential to go with it (`service/node_inbound_link.go`).
+
+**One client, several servers.** A client of this panel is one record with one name, one set of values and one
+deadline, however many servers it runs on. If a node reports another version of it, the master takes that over
+at once when the client runs only there. Otherwise every other server has to report the same version first;
+until then the base of the inbound holds the master's own entry, so no push names the client. A server that
+says otherwise settles it: after a pause the node gets the master's version back. The pause starts shorter the
+later the client was changed here and doubles each time, so two masters that disagree do not push in turn
+(`service/node_client_versions.go`; names: `node_client_rename.go`). Passwords are kept per inbound instead.
+
+**Clients switched off on the node.** A node reports a client as off for two reasons, and the master has to
+treat them differently. A cut-off by the limits is lifted when the master's own limits allow the client. A
+switch by the node's admin is an edit: the node stamps it (`client_traffics.switched_at` / `switched_off`,
+also in the snapshot), and the master takes it over when the client runs only there, else it leaves the client
+off on that node. What the master knows of these switches is in `node_client_switches`; its pushes name them,
+and the node switches a client on again only for a push that knows of its last switch
+(`service/node_client_switches.go`, `service/node_client_holds.go`).
+
+**Passwords of a client.** Each inbound has its own (`client_inbounds.password`), since a Shadowsocks 2022 key
+fits one cipher only; `ListForInbound` puts it in the client it returns. `clients.password` is what the next
+inbound is offered and is never served by itself. An edit that leaves the password alone leaves every inbound
+its own, a push names the one of its inbound (`service/client_link.go`).
 
 **Where to look for node bugs:**
 
@@ -367,34 +435,89 @@ merged with GUID-based baselines to avoid double counting after resets.
 `model.NodeClientTraffic`, `model.ClientGlobalTraffic` (cross-master totals).
 A client reset is queued per hosting node in `model.NodePendingReset` (`service/node_reset_queue.go`)
 and replayed by the node sync until the node accepts it.
-Periodic resets: `job/periodic_traffic_reset_job.go` (keyed off `Inbound.TrafficReset`).
+
+Client mutations reserve node dispatch turns when their local transactions commit. The writer and
+inbound mutex are released before dispatch waits. Conflicting inbounds are ordered, independent
+inbounds can use any of four live slots on a node, and full deletion and reconciliation use an
+exclusive node turn. Each live push waits up to four seconds for its turn and then receives up to
+four seconds for the whole RPC batch. A saturated delta is left dirty for reconciliation. Full
+deletions are stored in the transactional node outbox and retried until the direct peer confirms
+deletion or absence. HTTP requests can also include validation, writer waits and multiple waves of
+inbound work. A direct acknowledgment can report downstream work pending alongside these results.
+
+Node traffic polls run independently within the shared worker limit. The publisher sums the latest
+valid speed sample from every eligible node. Display samples expire after two five-second windows
+and leave the cumulative counter baseline available for the next poll.
+Periodic resets: `job/periodic_traffic_reset_job.go` (keyed off `Inbound.TrafficReset`). A node runs the schedule of
+an inbound in the time zone of the panel that manages it (`Inbound.TrafficResetZone`, `service/traffic_reset_zone.go`),
+so both begin a period at the same moment and a cap is spent once in each; the zone counts for the clients of that
+inbound with a period of their own too. The job keeps the time of its last run (setting `trafficResetsRunAt`) and
+resets what began since, so a period that began while the panel was down is made up at its next start.
+
+Cross-panel totals are stored per master GUID and hosted email, separately from local
+`client_traffics`. Directional counter changes, including lower values and resets, persist
+on the next push. Identical totals refresh only when the persisted timestamp is at least
+one hour old; pushes still send the same batches. Display and quota reads retain the
+inclusive 24-hour persisted-row freshness window. Full-list snapshots remain local-only,
+while slim/detail reads and downstream forwarding retain their global overlays.
+
+The heartbeat coarsens liveness, not counter propagation: an idle master can expire up to
+one hour earlier relative to its final unchanged push. Active hourly refresh leaves roughly
+23 hours of missed-push margin. No cache, external service or configurable interval is added.
+
+#### Remote client depletion cutoffs
+
+When the effective depletion-restart setting is enabled, the master records remote
+cutoffs in the same transaction that disables depleted clients. The normal
+configuration path delivers the credential change. A capable receiver validates
+its panel GUID and the current Xray configuration before acknowledging that
+inactive clients can no longer use their established sessions. A lost response
+remains retryable. A metadata edit does not retire a pending cutoff for the same
+disabled client.
+
+Legacy receivers use a whole-core restart after the configuration is reconciled.
+The master records the attempt before
+dispatch, reschedules failures known to precede request delivery and HTTP 401 or
+403 rejections, and retains an unresolved record if it cannot confirm the result. It does not replay
+an ambiguous restart. Upgrade the same receiver so the master can verify cutoff
+via the GUID-bound API. On a legacy receiver, verify disabled credentials and use
+an explicit operator restart if cutoff is urgent. That manual restart does not
+acknowledge the master's record. A token rotation requires GUID-bound recovery
+when the original legacy token binding can no longer be verified.
 
 ### 5.4 Background jobs (cron)
 
 All registered in `web.go` → `startTask()`. Each is a struct with a `Run()` method in `internal/web/job/`:
 
-| Schedule            | Job                                                                                              | Purpose / condition                                                                   |
-| ------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| `@every 1s`         | `check_xray_running_job`                                                                         | Restart Xray if it died (2 consecutive down checks)                                   |
-| `@every 30s`        | (inline func in `startTask`)                                                                     | Debounced Xray restart — consumes the "need restart" flag (§5.1)                      |
-| `@every 5s`         | `xray_traffic_job`                                                                               | Pull traffic stats from Xray (5s start delay)                                         |
-| `@every 5s`         | `node_heartbeat_job`                                                                             | Probe child nodes (online/offline)                                                    |
-| `@every 5s`         | `node_traffic_sync_job`                                                                          | Pull + merge node traffic; push reconciliation                                        |
-| `@every 10s`        | `check_client_ip_job`                                                                            | Enforce per-client IP limits                                                          |
-| `@every 10s`        | `mtproto_job`                                                                                    | Reconcile `mtg` sidecars against enabled MTProto inbounds                             |
-| `@every 10s`        | `amneziawg_job`                                                                                  | Reconcile embedded AmneziaWG interfaces against enabled local inbounds                |
-| `@every 5m`         | `outbound_subscription_job`                                                                      | Refresh outbound provider configs                                                     |
-| `@every 10m`        | `clear_logs_job` (`PruneXrayLogsJob`)                                                            | Truncate Xray access/error logs once either exceeds 64 MiB                            |
-| `@hourly`           | `warp_ip_job`, `periodic_traffic_reset_job("hourly")`                                            | WARP IP rotation; traffic resets                                                      |
-| `@daily`            | `clear_logs_job`, `periodic_traffic_reset_job("daily")`, `periodic_traffic_reset_job("monthly")` | IP-limit and Xray access/error log cleanup; daily resets and due monthly resets       |
-| `@weekly`           | `periodic_traffic_reset_job("weekly")`                                                           | Weekly traffic resets                                                                 |
-| default `@every 1m` | `ldap_sync_job`                                                                                  | Only if LDAP enabled; schedule configurable                                           |
-| default `@daily`    | `stats_notify_job`                                                                               | Only if TG bot enabled; schedule configurable                                         |
-| default `@daily`    | `discord_notify_job`                                                                             | Only if Discord bot enabled; schedule configurable                                    |
-| `@every 2m`         | `check_hash_storage`                                                                             | Only if TG bot enabled; expires bot callback hashes                                   |
-| `@every 1m`         | `check_cpu_usage`                                                                                | Only if a CPU alarm is configured (TG, Discord, or email); publishes `cpu.high`       |
-| `@every 1m`         | `check_memory_usage`                                                                             | Only if a memory alarm is configured (TG, Discord, or email); publishes `memory.high` |
-| configurable        | `free_os_memory`                                                                                 | Only if `sys.MemoryReleaseIntervalMinutes() > 0`; returns heap to OS                  |
+| Schedule            | Job                                                        | Purpose / condition                                                                                   |
+| ------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `@every 1s`         | `check_xray_running_job`                                   | Restart Xray if it died (2 consecutive down checks)                                                   |
+| `@every 30s`        | (inline func in `startTask`)                               | Debounced Xray restart — consumes the "need restart" flag (§5.1)                                      |
+| `@every 2s`         | (inline func in `startTask`)                               | Advance one step of a queued inbound move between hosts                                               |
+| `@every 5s`         | `xray_traffic_job`                                         | Pull traffic stats from Xray (5s start delay)                                                         |
+| `@every 5s`         | `node_heartbeat_job`                                       | Probe child nodes (online/offline)                                                                    |
+| `@every 5s`         | `node_traffic_sync_job`                                    | Pull + merge node traffic; push reconciliation                                                        |
+| `@every 10s`        | `check_client_ip_job`                                      | Record client IPs (30-min window) and enforce per-client IP limits                                    |
+| `@every 10s`        | `mtproto_job`                                              | Reconcile `mtg` sidecars against enabled MTProto inbounds                                             |
+| `@every 10s`        | `amneziawg_job`                                            | Reconcile embedded AmneziaWG interfaces against enabled local inbounds                                |
+| `@every 10s`        | `tuic_job`                                                 | Reconcile the in-process TUIC servers against enabled local TUIC inbounds                             |
+| `@every 5m`         | `outbound_subscription_job`                                | Refresh outbound provider configs                                                                     |
+| `@every 5m`         | `reap_sync_orphans_job`                                    | Repair legacy activation expiries, then reap sync orphans                                            |
+| `@every 5m`         | `remote_routing_job`                                       | Refresh the remote Happ and Clash/Mihomo routing URLs, off the request path                           |
+| `@every 10m`        | `clear_logs_job` (`PruneXrayLogsJob`)                      | Truncate Xray access/error logs once either exceeds 64 MiB                                            |
+| `0 */15 * * * *`    | `periodic_traffic_reset_job`, (inline func in `startTask`) | Every reset whose period began since the last run (also at start); give the nodes this panel's zone   |
+| `@hourly`           | `warp_ip_job`                                              | WARP IP rotation                                                                                      |
+| `@daily`            | `clear_logs_job`                                           | IP-limit and Xray access/error log cleanup                                                            |
+| default `@every 1m` | `ldap_sync_job`                                            | Only if LDAP enabled; schedule configurable                                                           |
+| default `@daily`    | `stats_notify_job`                                         | Only if TG bot enabled; schedule configurable                                                         |
+| default `@daily`    | `discord_notify_job`                                       | Only if Discord bot enabled; schedule configurable                                                    |
+| default `@daily`    | `wechat_notify_job`                                        | Only if WeChat notifications are enabled; schedule configurable                                       |
+| `@every 2m`         | `check_hash_storage`                                       | Only if TG bot enabled; expires bot callback hashes                                                   |
+| `@every 1m`         | `check_cpu_usage`                                          | Only if a CPU alarm is configured (TG, Discord, or email); publishes `cpu.high`                       |
+| `@every 1m`         | `check_memory_usage`                                       | Only if a memory alarm is configured (TG, Discord, or email); publishes `memory.high`                 |
+| `@every 1m`         | `client_traffic_alert_job`                                 | Idle unless a notifier selected the event; publishes `client.traffic.high`                            |
+| `@every 1m`         | `sub_leak_alert_job`                                       | Idle unless the switch is on and a notifier selected the event; publishes `sub.leak.detected`         |
+| configurable        | `free_os_memory`                                           | Only if `sys.MemoryReleaseIntervalMinutes() > 0`; returns heap to OS                                  |
 
 To change _when_ something runs, edit `startTask()`. To change _what_ it does, edit the job file.
 
@@ -432,11 +555,15 @@ also has protocol schemas under `frontend/src/schemas/protocols/` and `frontend/
 
 `internal/eventbus/` is a minimal buffered-channel pub/sub. Producers call a non-blocking
 `Publish(Event)`; all subscribers receive every event. Event types: `outbound.down|up`,
-`xray.crash`, `node.down|up`, `cpu.high`, `memory.high`, `login.attempt`, with structured
-payloads (OutboundHealthData, NodeHealthData, LoginEventData, SystemMetricData). Producers
-include the CPU/memory jobs, node heartbeat, and login handling; consumers include the
+`xray.crash`, `node.down|up`, `cpu.high`, `memory.high`, `login.attempt`,
+`client.traffic.high`, `sub.leak.detected`, with structured payloads (OutboundHealthData,
+NodeHealthData, LoginEventData, SystemMetricData, ClientTrafficData, SubLeakData). Producers
+include the CPU/memory jobs, the client traffic and subscription sharing alert jobs, node
+heartbeat, and login handling; consumers include the
 Telegram bot, the Discord bot (`service/discord/`), and the email notifier (`service/email/`). Use it for cross-cutting
 notifications instead of importing notification services into producers.
+Notifiers register with `SubscribeAlerts`, which paces the down/up events of a flapping node or
+outbound (`health_pace.go`): one of each kind a minute, and the state that lasts is always told.
 
 ### 5.8 Tunnel health monitor
 
@@ -460,12 +587,13 @@ for AutoMigrate in `internal/database/db.go`.
 | `Inbound`                       | An Xray inbound                           | `Tag` (unique), `Port`, `Protocol`, `Settings`/`StreamSettings`/`Sniffing` (JSON), `Enable`, `TrafficReset`, `NodeID`, **`OriginNodeGuid`**, `ClientStats` (assoc) |
 | `Client`                        | In-memory client view                     | UUID/email/flow/limits (parsed from inbound JSON; not persisted)                                                                                                   |
 | `ClientRecord`                  | Persisted client (`clients`)              | `Email` (unique), `SubID`, `UUID`, `TotalGB`, `ExpiryTime`, `LimitIP`, `Group`, `Reset`                                                                            |
-| `ClientGroup` / `ClientInbound` | Grouping + client↔inbound join            | many-to-many wiring, `FlowOverride`                                                                                                                                |
+| `ClientGroup` / `ClientInbound` | Grouping + client↔inbound join            | many-to-many wiring, `FlowOverride`, `Password`                                                                                                                    |
 | `ClientExternalLink`            | Extra links attached to a client          | `Kind`, `Value`, `Remark`, `SortIndex`                                                                                                                             |
 | `Host`                          | Subscription host overrides (per inbound) | `Address`, `Port`, `Sni`, `Path`, `Security`, `Fingerprint`, `SortOrder`, visibility/exclusion flags                                                               |
 | `Node`                          | A managed child panel                     | `Guid`, `Address`, `Status`, `TlsVerifyMode`, `PinnedCertSha256`, `ConfigDirty`, version/heartbeat/metric fields                                                   |
 | `NodeClientTraffic`             | Per-node client traffic baseline          | cross-node merge (anti-double-count)                                                                                                                               |
 | `NodePendingReset`              | Client resets a node has not confirmed    | `NodeId`, `Email`, `QueuedAt`; replayed by the node sync, freezes that client's node verdict until delivered                                                       |
+| `NodeInboundBase`               | What a node last had of an inbound        | `InboundId`, `NodeId`, `Fields`/`Clients` (digests), `Source`; a full push names what differs from it, and the node keeps its own version of all else              |
 | `NodeClientIp`                  | Per-node client IP attribution            | `NodeGuid`, `Email`, `Ips`                                                                                                                                         |
 | `ClientGlobalTraffic`           | Cross-master usage totals                 | `MasterGuid`, `Email`, `Up`, `Down`                                                                                                                                |
 | `xray.ClientTraffic`            | Per-client counters (`client_traffics`)   | `Email`, `Up`, `Down`, `Total`, `ExpiryTime`, `LastOnline`                                                                                                         |
@@ -545,6 +673,28 @@ for AutoMigrate in `internal/database/db.go`.
 9. **Cross-cutting notifications go through `internal/eventbus/`** — publish an event instead
    of importing the Telegram/Discord/email services into producers.
 
+### Inbound move reservations (#7237)
+
+`internal/database/inboundmove` stores coordinator jobs and participant receipts in SQLite and PostgreSQL. Jobs bind a UUID to one logical inbound, its source and destination, and a snapshot digest. The generated job ID is the epoch. Participant receipts track a panel-local resource and the newest epoch seen for that coordinator and inbound. Reservations survive restarts, and releasing them retains the receipts for idempotent retries. The rows contain digests and identifiers only. They are included in database migration alongside panel state.
+
+The coordinator records a dispatch before calling a participant. Expiry lets a worker inspect the same step for authenticated evidence. A worker may send a new command only after claiming an undispatched step. Checkpoint writes run on the traffic writer, and participant calls run outside the write transaction. Ownership finalization uses the recorded destination verification and updates the central inbound atomically with its checkpoint.
+
+A destination takes a moved inbound under the same rules as a pushed one. The preview and the stage and validate steps refuse a protocol nodes do not host, and anything that belongs to the server the inbound ran on (`ErrHostBoundSetting`).
+
+Node polling records move state before fetching the snapshot and checks it again before merging. This prevents a delayed poll from adopting a staged copy after the reservation changes. The coordinator reads the inbound, client associations, shared memberships, dependent references, central counters and node/email baselines in one database snapshot. That internal capture includes credentials and must stay out of progress responses and logs.
+
+The participant transport negotiates panel identity over verified HTTPS and binds requests to an enrolled node token or verified client certificate. An administrator uses the Inbounds move dialog to preview the change, reserve it and start the worker. Compatible nodes can be explicitly enrolled using the configured node-admin credential. Reservation and step status bind the GUID, generations, epoch, resource and digest. Recovery status lets the enrolled credential inspect its high-water mark and latest receipt without authorizing a runtime mutation.
+
+The participant compares its stored inbound configuration and current client memberships with the coordinator's preview digest. It repeats that comparison before source quiescence and cleanup. The coordinator stages and validates the disabled destination before quiescing the source. It preserves previously recorded usage on the master and leaves both Xray processes running. Removing the source listener closes its connections from Xray-core 26.12.22 on; under an older core an established TCP connection can continue. Usage during the cutover may be skipped. After cleanup, the operator can review the new assignment, adjust destination settings and enable the inbound manually. Inbounds backed by MTProto, TUIC or AmneziaWG and inbounds with managed fallback relationships fail preflight.
+
+A lost reply can be reconciled from the same authenticated participant's durable step receipt. Explicit recovery can retry the exact bound request when the peer has no receipt or verify and finish a pending runtime intent. Changed process or database generations pause in-flight moves. Explicit Recover or Safe Abort can rebind the exact operation after authenticated coordinator and participant receipts, high-water marks, and current inbound state agree. Missing acknowledged receipts and conflicting ownership leave reservations in place. Before resuming with a staged destination, compare its transferable configuration and complete client membership with the digest recorded in the preview. Idle enrollment can be refreshed by an administrator with the same credential. The panel's restore endpoints require backups to preserve completed move history and wait for active moves to be resolved. SQLite checks the uploaded image before replacement. PostgreSQL archive restores validate history inside the restore transaction. Replacing a database outside these restore endpoints requires operator reconciliation with the other panel.
+
+An unstarted reservation from before a panel restart can be cancelled after verifying that its ledger is empty on the coordinator and participants. Create a fresh preview before starting again. During partial reservation, the coordinator requires durable terminal replies even from peers whose reserve reply was missing. A peer with no reservation records a terminal receipt without deleting data, so a delayed Reserve cannot revive the move.
+
+For a disabled move that failed before source quiescence, the administrator can safely cancel. The coordinator persists the abort direction before sending requests, releases the disabled destination first (deleting only its bound staged inbound after proving its listener absent), then releases the source without changing it. Each release has an exact durable receipt; retrying cancellation after a lost acknowledgement resumes the same abort. The central fence stays until both acknowledgements commit. Once quiescence is uncertain, cancellation is refused; explicit recovery may reverify the bound disabled destination, revalidate the local master source, commit the missing disable and remove only its listener.
+
+Recovery and safe cancellation both ask the participants, so neither ends a move whose other server is gone. The administrator can give up on a paused move instead (`abandon`). The coordinator settles it alone: the inbound stays with the host on record, which is the source before ownership finalization and the destination after it, and since a destination is always left disabled no step can leave two hosts serving it. In the same transaction the job drops its fence and records which node still has to release its reservation and which copy it has to delete, as a pending inbound deletion. `releaseAbandonedMoves` sends the release at the start of the node's next reconcile. The participant accepts it from the credential that made the reservation, at any step and after a restart of either panel. When the coordinator is the one that is gone, the participant's own Inbounds page lists the reservation after two minutes (`GET /move/held`) and the administrator releases it there; the inbound stays as it is, and a coordinator that returns is refused every further step.
+
 ---
 
 ## 9. Build / Test / Lint (verify your changes)
@@ -583,7 +733,7 @@ root → `go build ./...` / `go run main.go`.
 
 **Docker:** `docker compose up -d` (uses `Dockerfile` + `DockerEntrypoint.sh`).
 
-**CI** (`.github/workflows/`): `ci.yml` (build/test/lint), `codeql.yml` (security scan),
+**CI** (`.github/workflows/`): `ci.yml` (build/test/lint),
 `mutation.yml` (mutation testing), `docker.yml` + `release.yml`
 (multi-arch image + release builds), `cleanup_caches.yml`.
 
@@ -604,7 +754,7 @@ root → `go build ./...` / `go run main.go`.
   (`FetchCertFingerprint`), `service/node_mtls.go`, and `runtime/tls_client.go`.
 - **Restart is signal-driven.** `main.go` traps SIGHUP to restart panel+sub servers; the
   in-process restart hook (`global.SetRestartHook`) funnels into the same path.
-- **i18n:** backend catalogs in `internal/web/translation/` (13 locales, shared with the
+- **i18n:** backend catalogs in `internal/web/translation/` (14 locales, shared with the
   frontend); frontend wiring in `frontend/src/i18n/`. Persian (`fa_IR`) is a first-class
   locale (Jalali calendar via `persian-calendar-suite`).
 - **Tests live next to code** (`foo.go` ↔ `foo_test.go`), plus golden snapshots in

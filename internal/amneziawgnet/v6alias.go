@@ -80,18 +80,25 @@ func desiredV6Aliases(inst amneziawg.Instance) map[string]v6Alias {
 // case on every steady-state reconcile tick, so a healthy system issues no
 // exec calls at all most of the time.
 func diffV6Aliases(oldInst, newInst amneziawg.Instance) (add, remove []v6Alias) {
-	oldSet, newSet := desiredV6Aliases(oldInst), desiredV6Aliases(newInst)
-	for email, oldAlias := range oldSet {
-		if newAlias, ok := newSet[email]; ok && newAlias == oldAlias {
-			continue
-		}
-		remove = append(remove, oldAlias)
+	// Diff by (Addr, Iface) rather than peer email so renames and address
+	// transfers keep the live host alias instead of emitting add+remove.
+	oldByAlias := make(map[v6Alias]struct{})
+	for _, a := range desiredV6Aliases(oldInst) {
+		oldByAlias[a] = struct{}{}
 	}
-	for email, newAlias := range newSet {
-		if oldAlias, ok := oldSet[email]; ok && oldAlias == newAlias {
-			continue
+	newByAlias := make(map[v6Alias]struct{})
+	for _, a := range desiredV6Aliases(newInst) {
+		newByAlias[a] = struct{}{}
+	}
+	for a := range oldByAlias {
+		if _, keep := newByAlias[a]; !keep {
+			remove = append(remove, a)
 		}
-		add = append(add, newAlias)
+	}
+	for a := range newByAlias {
+		if _, had := oldByAlias[a]; !had {
+			add = append(add, a)
+		}
 	}
 	return add, remove
 }
@@ -117,16 +124,30 @@ const ipCommandTimeout = 3 * time.Second
 // aliased at once is harmless). Never surfaces an error — an alias failing
 // only narrows that one peer's own outbound-source-identity feature, never
 // a reason to fail the tunnel or its SOCKS5 relay.
-func applyV6Aliases(add, remove []v6Alias) {
-	for _, a := range add {
-		addV6Alias(a)
+func (m *Manager) applyV6Aliases(add, remove []v6Alias) {
+	if m.v6Owned == nil {
+		m.v6Owned = map[v6Alias]struct{}{}
 	}
+	for _, a := range add {
+		if addV6Alias(a) {
+			m.v6Owned[a] = struct{}{}
+		}
+	}
+	// A peer may name an address the host already owns (::1 on lo, its own
+	// public /128): only what this Manager itself added is ever deleted.
 	for _, a := range remove {
+		if _, ours := m.v6Owned[a]; !ours {
+			logger.Debugf("amneziawgnet: leaving IPv6 address %s on %s, not aliased by this process", a.Addr, a.Iface)
+			continue
+		}
+		delete(m.v6Owned, a)
 		removeV6Alias(a)
 	}
 }
 
-func addV6Alias(a v6Alias) {
+// addV6Alias reports whether the alias is on the host because of this call;
+// an address that was already there is the host's own, not ours to remove.
+func addV6Alias(a v6Alias) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), ipCommandTimeout)
 	defer cancel()
 	// nodad: this address is a specific peer's own admin-assigned identity,
@@ -136,16 +157,15 @@ func addV6Alias(a v6Alias) {
 	stderr, err := runIP(ctx, "-6", "addr", "add", a.Addr+"/128", "dev", a.Iface, "nodad")
 	if err == nil {
 		logger.Infof("amneziawgnet: aliased IPv6 address %s onto %s", a.Addr, a.Iface)
-		return
+		return true
 	}
 	if strings.Contains(stderr, "File exists") {
-		// Already the desired end state -- most commonly hit once, harmlessly,
-		// right after an ungraceful panel restart (the OS-level alias from
-		// before the crash outlives the process; the in-memory managed map
-		// doesn't).
-		return
+		// Already there: the host's own address, or an alias an ungraceful
+		// restart left behind -- indistinguishable, so neither is ours.
+		return false
 	}
 	logger.Warningf("amneziawgnet: alias IPv6 address %s onto %s: %v (%s)", a.Addr, a.Iface, err, strings.TrimSpace(stderr))
+	return false
 }
 
 func removeV6Alias(a v6Alias) {

@@ -2,13 +2,16 @@ package controller
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
 	"github.com/GFW-knocker/3x-ui/v3/internal/logger"
 	"github.com/GFW-knocker/3x-ui/v3/internal/util/crypto"
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/wirecodec/nodepb"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/entity"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/middleware"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/service"
@@ -80,6 +83,7 @@ func (a *SettingController) initRouter(g *gin.RouterGroup) {
 	g.POST("/apiTokens/setEnabled/:id", a.setApiTokenEnabled)
 	g.POST("/testSmtp", a.testSmtp)
 	g.POST("/testTgBot", a.testTgBot)
+	g.POST("/tgBotCapabilities", a.tgBotCapabilities)
 	g.POST("/testDiscord", a.testDiscord)
 }
 
@@ -200,6 +204,10 @@ func (a *SettingController) updateUser(c *gin.Context) {
 		return
 	}
 	user := session.GetLoginUser(c)
+	if user == nil {
+		pureJsonMsg(c, http.StatusUnauthorized, false, "Please sign in again")
+		return
+	}
 	if user.Username != form.OldUsername || !crypto.CheckPasswordHash(user.Password, form.OldPassword) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), errors.New(I18nWeb(c, "pages.settings.toasts.originalUserPassIncorrect")))
 		return
@@ -212,21 +220,38 @@ func (a *SettingController) updateUser(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUserError"), err)
 		return
 	}
-	err = a.userService.UpdateUser(user.Id, form.NewUsername, form.NewPassword)
+	committedEpoch, err := a.userService.UpdateUserWithEpoch(user.Id, user.LoginEpoch, form.NewUsername, form.NewPassword)
+	if errors.Is(err, panel.ErrUserEpochConflict) {
+		pureJsonMsg(c, http.StatusConflict, false, err.Error())
+		return
+	}
 	if err == nil {
-		user.Username = form.NewUsername
-		user.Password, _ = crypto.HashPasswordAsBcrypt(form.NewPassword)
-		if saveErr := session.SetLoginUser(c, user); saveErr != nil {
-			err = saveErr
-		}
+		// The cookie carries the epoch this update committed: a later revocation still ends it.
+		err = session.SetLoginUser(c, &model.User{Id: user.Id, LoginEpoch: committedEpoch})
 	}
 	jsonMsg(c, I18nWeb(c, "pages.settings.toasts.modifyUser"), err)
 }
 
 // restartPanel restarts the panel service after a delay.
 func (a *SettingController) restartPanel(c *gin.Context) {
+	answer := entity.PanelRestart{TLS: c.Request.TLS != nil, NextTLS: a.settingService.DirectHTTPSConfigured()}
+	if addr, ok := c.Request.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
+		answer.Port = addr.Port
+	}
+	answer.NextPort, _ = a.settingService.GetListenPort()
 	err := a.panelService.RestartPanel(time.Second * 3)
-	jsonMsg(c, I18nWeb(c, "pages.settings.restartPanelSuccess"), err)
+	writeNodeMsgObj(c, I18nWeb(c, "pages.settings.restartPanelAccepted"), answer, err, func() *nodepb.Envelope {
+		return &nodepb.Envelope{
+			Obj: &nodepb.Envelope_PanelRestart{
+				PanelRestart: &nodepb.PanelRestart{
+					Port:     int32(answer.Port),
+					Tls:      answer.TLS,
+					NextPort: int32(answer.NextPort),
+					NextTls:  answer.NextTLS,
+				},
+			},
+		}
+	})
 }
 
 // getDefaultXrayConfig retrieves the default Xray configuration.
@@ -347,6 +372,42 @@ func (a *SettingController) testTgBot(c *gin.Context) {
 	}
 	jsonMsg(c, I18nWeb(c, "pages.settings.tgBotNotRunning"), errors.New("bot not started"))
 }
+
+// tgBotCapabilities reports what the bot can do. Inline mode is a BotFather
+// switch the API can read but never set, so the panel warns when lists can't open.
+func (a *SettingController) tgBotCapabilities(c *gin.Context) {
+	enabled, err := a.settingService.GetTgbotEnabled()
+	if err != nil || !enabled {
+		jsonMsg(c, I18nWeb(c, "pages.settings.tgBotNotEnabled"), errors.New("telegram bot disabled"))
+		return
+	}
+	if tgCapsFunc == nil {
+		jsonMsg(c, I18nWeb(c, "pages.settings.tgBotNotRunning"), errors.New("bot not started"))
+		return
+	}
+	caps, err := tgCapsFunc()
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.settings.tgTestFailed")+": "+err.Error(), err)
+		return
+	}
+	jsonObj(c, caps, nil)
+}
+
+// TgBotCapabilities is the browser-safe shape of the bot's own capabilities.
+type TgBotCapabilities struct {
+	InlineEnabled bool `json:"inlineEnabled" example:"true"`
+	// GroupPrivacy off means the bot reads every group message; when it is on,
+	// a bare /start in a group is invisible to the bot.
+	GroupPrivacy bool   `json:"groupPrivacy" example:"false"`
+	Username     string `json:"username" example:"xui_bot"`
+	Running      bool   `json:"running" example:"true"`
+}
+
+// tgCapsFunc is wired from the web layer; importing tgbot here is circular.
+var tgCapsFunc func() (TgBotCapabilities, error)
+
+// SetTgBotCapsFunc registers the capability probe.
+func SetTgBotCapsFunc(fn func() (TgBotCapabilities, error)) { tgCapsFunc = fn }
 
 // testTgFunc is set from web layer to test Telegram sending without circular imports.
 var testTgFunc func() error

@@ -18,6 +18,7 @@ import (
 	"github.com/GFW-knocker/3x-ui/v3/internal/eventbus"
 	xuilogger "github.com/GFW-knocker/3x-ui/v3/internal/logger"
 	"github.com/GFW-knocker/3x-ui/v3/internal/web/runtime"
+	"github.com/GFW-knocker/3x-ui/v3/internal/web/service"
 )
 
 // goingDownNodes seeds n online nodes whose address refuses connections, so the
@@ -28,6 +29,9 @@ func goingDownNodes(t *testing.T, n int) {
 	dbtest.InitDB(t, filepath.Join(t.TempDir(), "x-ui.db"))
 	runtime.SetManager(runtime.NewManager(runtime.LocalDeps{APIPort: func() int { return 0 }, SetNeedRestart: func() {}}))
 	t.Cleanup(func() { runtime.SetManager(nil) })
+	if err := (&service.SettingService{}).SetNodeDownThreshold(1); err != nil {
+		t.Fatalf("SetNodeDownThreshold: %v", err)
+	}
 	srv := httptest.NewServer(nil)
 	host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
 	portNum, _ := strconv.Atoi(port)
@@ -45,10 +49,16 @@ func goingDownNodes(t *testing.T, n int) {
 
 func collectNodeEvents(t *testing.T) func() []eventbus.Event {
 	t.Helper()
+	const flushMarker = eventbus.EventType("test.flush")
 	bus := eventbus.New(eventbus.DefaultBufferSize)
 	var mu sync.Mutex
 	var got []eventbus.Event
+	flushed := make(chan struct{}, 1)
 	bus.Subscribe("test", func(e eventbus.Event) {
+		if e.Type == flushMarker {
+			flushed <- struct{}{}
+			return
+		}
 		mu.Lock()
 		got = append(got, e)
 		mu.Unlock()
@@ -60,7 +70,14 @@ func collectNodeEvents(t *testing.T) func() []eventbus.Event {
 		bus.Stop()
 	})
 	return func() []eventbus.Event {
-		time.Sleep(300 * time.Millisecond)
+		t.Helper()
+		// The bus delivers in publication order, so the marker arrives after every earlier event.
+		bus.Publish(eventbus.Event{Type: flushMarker})
+		select {
+		case <-flushed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the event bus never delivered the flush marker")
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]eventbus.Event(nil), got...)
@@ -73,7 +90,10 @@ func TestHeartbeatSummarizesNodeDownBurst(t *testing.T) {
 	goingDownNodes(t, 12)
 	events := collectNodeEvents(t)
 
-	NewNodeHeartbeatJob().Run()
+	heartbeat := NewNodeHeartbeatJob()
+	t.Cleanup(heartbeat.Close)
+	heartbeat.Run()
+	heartbeat.workers.Wait()
 
 	got := events()
 	if len(got) != 1 {
@@ -89,13 +109,17 @@ func TestHeartbeatKeepsSingleNodeDownEvent(t *testing.T) {
 	goingDownNodes(t, 1)
 	events := collectNodeEvents(t)
 
-	NewNodeHeartbeatJob().Run()
+	heartbeat := NewNodeHeartbeatJob()
+	t.Cleanup(heartbeat.Close)
+	heartbeat.Run()
+	heartbeat.workers.Wait()
 
 	got := events()
 	if len(got) != 1 || got[0].Source != "node-00" {
 		t.Fatalf("events = %+v, want the node's own node.down", got)
 	}
-	if _, ok := got[0].Data.(*eventbus.NodeHealthData); !ok {
-		t.Fatalf("single node.down lost its health data: %#v", got[0].Data)
+	data, ok := got[0].Data.(*eventbus.NodeHealthData)
+	if !ok || !strings.Contains(data.DownReason(), "connection refused") {
+		t.Fatalf("single node.down does not say why: %#v", got[0].Data)
 	}
 }

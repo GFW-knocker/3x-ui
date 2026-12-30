@@ -3,6 +3,7 @@ package database
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,7 +18,7 @@ func hostColumns() []string {
 		"override_sni_from_address", "keep_sni_blank", "pinned_peer_cert_sha256",
 		"verify_peer_cert_by_name", "allow_insecure", "ech_config_list",
 		"mux_params", "sockopt_params", "final_mask", "vless_route",
-		"exclude_from_sub_types", "mihomo_ip_version", "mihomo_x25519", "shuffle_host", "node_guids",
+		"exclude_from_sub_types", "mihomo_ip_version", "mihomo_x25519", "shuffle_host", "random_count", "node_guids",
 		"created_at", "updated_at",
 	}
 }
@@ -79,5 +80,35 @@ func TestPruneOrphanedHosts(t *testing.T) {
 	}
 	if cnt != 0 {
 		t.Fatalf("orphan host not pruned, count=%d", cnt)
+	}
+}
+
+func TestPruneOrphanedFallbacks(t *testing.T) {
+	if err := InitDB(filepath.Join(t.TempDir(), "x-ui.db")); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseDB() })
+	host := &model.Inbound{Tag: "host", Port: 443, Protocol: model.VLESS}
+	if err := db.Create(host).Error; err != nil {
+		t.Fatal(err)
+	}
+	const gone = 99999
+	kept := []model.InboundFallback{{MasterId: host.Id, ChildId: gone, Dest: "8080"}, {MasterId: host.Id, ChildId: host.Id}}
+	if err := db.Create(&kept).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&[]model.InboundFallback{{MasterId: gone, Dest: "8080"}, {MasterId: host.Id, ChildId: gone}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneOrphanedFallbacks(); err != nil {
+		t.Fatal(err)
+	}
+	var left []model.InboundFallback
+	if err := db.Order("id").Find(&left).Error; err != nil {
+		t.Fatal(err)
+	}
+	kept[0].ChildId = 0
+	if !slices.Equal(left, kept) {
+		t.Fatalf("rules left = %+v, want %+v", left, kept)
 	}
 }

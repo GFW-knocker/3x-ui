@@ -23,7 +23,7 @@ const SECURITY_SCHEMES = {
     type: 'http',
     scheme: 'bearer',
     description:
-      'API token from Settings → Security → API Token. Send as `Authorization: Bearer <token>`.',
+      'Scoped API token from Settings → Security → API Token. Send as `Authorization: Bearer <token>`.',
   },
   cookieAuth: {
     type: 'apiKey',
@@ -266,7 +266,9 @@ function buildOperation(ep, tag) {
           ...(ep.responseSchemaArrayNullable ? { nullable: true } : {}),
           items: ref,
         }
-      : ref;
+      : ep.responseSchemaNullable
+        ? { oneOf: [ref, { type: 'object', nullable: true, enum: [null] }] }
+        : ref;
     if (successExample === undefined) {
       successExample = { success: true, obj: ep.responseSchemaArray ? [obj] : obj };
     }
@@ -319,6 +321,22 @@ function buildOperation(ep, tag) {
   return op;
 }
 
+const snapshotInboundPartSchema = {
+  ...SCHEMAS.Inbound,
+  description:
+    'Single stored Inbound returned by GET /panel/api/inbounds/trafficSnapshot in structurePart mode (up/down zeroed, clientStats always null or empty).',
+  properties: {
+    ...SCHEMAS.Inbound.properties,
+    clientStats: {
+      type: 'array',
+      nullable: true,
+      maxItems: 0,
+      description: 'Always null (or empty) on structurePart responses; never carries client stats.',
+      items: { $ref: '#/components/schemas/ClientTraffic' },
+    },
+  },
+};
+
 export function buildSpec() {
   const paths = {};
   for (const section of sections) {
@@ -342,12 +360,16 @@ export function buildSpec() {
       title: '3X-UI Panel API',
       version: PANEL_VERSION,
       description:
-        'Programmatic interface to a 3X-UI panel. Authenticate either by logging in (cookie) or with an API token from Settings → Security → API Token (Bearer). All endpoints under /panel/api/* honour both modes — an API token is a full-admin credential, so treat it like the panel password.',
+        'Programmatic interface to a 3X-UI panel. Authenticate either by logging in (cookie) or with a scoped API token from Settings → Security → API Token (Bearer). Token access is limited by its admin, monitor, node-sync, or node-admin scope; treat admin tokens like the panel password.',
     },
     servers: [{ url: '/', description: 'Current panel (basePath aware)' }],
     components: {
       securitySchemes: SECURITY_SCHEMES,
-      schemas: { ...SCHEMAS, WebSocketEnvelope: websocketEnvelopeSchema },
+      schemas: {
+        ...SCHEMAS,
+        NodeSnapshotInboundPart: snapshotInboundPartSchema,
+        WebSocketEnvelope: websocketEnvelopeSchema,
+      },
     },
     security: [{ bearerAuth: [] }, { cookieAuth: [] }],
     tags,

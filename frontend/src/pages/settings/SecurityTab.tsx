@@ -1,10 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Empty, Form, Input, Modal, Space, Spin, Switch, Tabs, message } from 'antd';
+import {
+  Button,
+  Empty,
+  Form,
+  Input,
+  Modal,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Tabs,
+  Tag,
+  message,
+} from 'antd';
 import { ApiOutlined, SafetyOutlined, UserOutlined } from '@ant-design/icons';
+import { endPanelSession } from '@/api/inboundInvalidation';
 import { ClipboardManager, HttpUtil, IntlUtil, RandomUtil } from '@/utils';
 import type { AllSetting } from '@/models/setting';
 import { SettingListItem } from '@/components/ui';
+import { useDatepicker } from '@/hooks/useDatepicker';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { catTabLabel } from './catTabLabel';
 import TwoFactorModal from './TwoFactorModal';
@@ -16,12 +31,14 @@ interface ApiMsg<T = unknown> {
   obj?: T;
 }
 
+type ApiTokenScope = 'admin' | 'monitor' | 'node-sync' | 'node-admin';
+
 interface ApiTokenRow {
   id: number;
   name: string;
   enabled: boolean;
   createdAt: number;
-  scope: 'admin' | 'monitor' | 'node-sync';
+  scope: ApiTokenScope;
   expiresAt: number;
 }
 
@@ -29,6 +46,7 @@ interface SecurityTabProps {
   allSetting: AllSetting;
   updateSetting: (patch: Partial<AllSetting>) => void;
   saveSetting: (payload: Partial<AllSetting> & Record<string, unknown>) => Promise<unknown>;
+  confirmLeave?: (action: () => void | Promise<void>) => void;
 }
 
 const UNIX_MILLISECONDS_THRESHOLD = 100_000_000_000;
@@ -57,9 +75,22 @@ const TFA_INITIAL: TfaState = {
   onConfirm: () => {},
 };
 
-export default function SecurityTab({ allSetting, updateSetting, saveSetting }: SecurityTabProps) {
+async function fetchApiTokenRows(): Promise<ApiTokenRow[] | null> {
+  const msg = (await HttpUtil.get('/panel/api/setting/apiTokens')) as ApiMsg<ApiTokenRow[]>;
+  if (!msg?.success) return null;
+  return Array.isArray(msg.obj) ? msg.obj : [];
+}
+
+export default function SecurityTab({
+  allSetting,
+  updateSetting,
+  saveSetting,
+  confirmLeave,
+}: SecurityTabProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const { isMobile } = useMediaQuery();
+  const { datepicker } = useDatepicker();
   const [modal, modalContextHolder] = Modal.useModal();
   const [messageApi, messageContextHolder] = message.useMessage();
 
@@ -76,6 +107,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
   const [apiTokensLoading, setApiTokensLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
   const [createName, setCreateName] = useState('');
+  const [createScope, setCreateScope] = useState<ApiTokenScope>('admin');
   const [creating, setCreating] = useState(false);
   const [createdToken, setCreatedToken] = useState<{ name: string; token: string } | null>(null);
 
@@ -103,6 +135,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
           twoFactorCode,
         })) as ApiMsg;
         if (msg?.success) {
+          endPanelSession();
           await HttpUtil.post('/logout');
           const basePath = window.X_UI_BASE_PATH || '/';
           window.location.replace(basePath);
@@ -114,7 +147,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
     [user],
   );
 
-  function onUpdateUserClick() {
+  function startUpdateUser() {
     if (allSetting.twoFactorEnable) {
       openTfa({
         title: t('pages.settings.security.twoFactorModalChangeCredentialsTitle'),
@@ -126,37 +159,53 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
         },
       });
     } else {
-      sendUpdateUser();
+      void sendUpdateUser();
     }
   }
 
-  const fetchApiTokens = useCallback(async () => {
+  function onUpdateUserClick() {
+    if (confirmLeave) {
+      confirmLeave(startUpdateUser);
+    } else {
+      startUpdateUser();
+    }
+  }
+
+  const loadApiTokens = useCallback(async () => {
+    setApiTokensLoading(true);
     try {
-      const msg = (await HttpUtil.get('/panel/api/setting/apiTokens')) as ApiMsg<ApiTokenRow[]>;
-      if (msg?.success) setApiTokens(Array.isArray(msg.obj) ? msg.obj : []);
+      const rows = await fetchApiTokenRows();
+      if (rows) setApiTokens(rows);
     } finally {
       setApiTokensLoading(false);
     }
   }, []);
 
-  const loadApiTokens = useCallback(async () => {
-    setApiTokensLoading(true);
-    await fetchApiTokens();
-  }, [fetchApiTokens]);
-
   useEffect(() => {
-    void fetchApiTokens();
-  }, [fetchApiTokens]);
+    let unmounted = false;
+    void (async () => {
+      try {
+        const rows = await fetchApiTokenRows();
+        if (!unmounted && rows) setApiTokens(rows);
+      } finally {
+        if (!unmounted) setApiTokensLoading(false);
+      }
+    })();
+    return () => {
+      unmounted = true;
+    };
+  }, []);
 
   async function copyToken(token: string) {
     if (!token) return;
     const ok = await ClipboardManager.copyText(token);
     if (ok) messageApi.success(t('copySuccess'));
-    else messageApi.error(t('copyFail') ?? 'Copy failed');
+    else messageApi.error(t('copyFail'));
   }
 
   function openCreateModal() {
     setCreateName('');
+    setCreateScope('admin');
     setCreateOpen(true);
   }
 
@@ -168,9 +217,10 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
     }
     setCreating(true);
     try {
-      const msg = (await HttpUtil.post('/panel/api/setting/apiTokens/create', { name })) as ApiMsg<{
-        token?: string;
-      }>;
+      const msg = (await HttpUtil.post('/panel/api/setting/apiTokens/create', {
+        name,
+        scope: createScope,
+      })) as ApiMsg<{ token?: string }>;
       if (msg?.success) {
         setCreateOpen(false);
         await loadApiTokens();
@@ -214,8 +264,31 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
 
   function formatTokenDate(ts: number): string {
     if (!ts) return '';
-    return IntlUtil.formatDate(apiTokenCreatedAtMilliseconds(ts));
+    return IntlUtil.formatDate(apiTokenCreatedAtMilliseconds(ts), datepicker);
   }
+
+  const scopeMeta: Record<ApiTokenScope, { label: string; description: string; color: string }> = {
+    admin: {
+      label: t('pages.settings.security.apiTokenScopeAdmin'),
+      description: t('pages.settings.security.apiTokenScopeAdminDesc'),
+      color: 'red',
+    },
+    monitor: {
+      label: t('pages.settings.security.apiTokenScopeMonitor'),
+      description: t('pages.settings.security.apiTokenScopeMonitorDesc'),
+      color: 'blue',
+    },
+    'node-sync': {
+      label: t('pages.settings.security.apiTokenScopeNodeSync'),
+      description: t('pages.settings.security.apiTokenScopeNodeSyncDesc'),
+      color: 'gold',
+    },
+    'node-admin': {
+      label: t('pages.settings.security.apiTokenScopeNodeAdmin'),
+      description: t('pages.settings.security.apiTokenScopeNodeAdminDesc'),
+      color: 'purple',
+    },
+  };
 
   function toggleTwoFactor() {
     if (!allSetting.twoFactorEnable) {
@@ -267,7 +340,11 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
         items={[
           {
             key: '1',
-            label: catTabLabel(<UserOutlined />, t('pages.settings.security.admin'), isMobile),
+            label: catTabLabel(
+              <UserOutlined aria-hidden />,
+              t('pages.settings.security.admin'),
+              isMobile,
+            ),
             children: (
               <>
                 <SettingListItem paddings="small" title={t('pages.settings.oldUsername')}>
@@ -310,7 +387,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
           {
             key: '2',
             label: catTabLabel(
-              <SafetyOutlined />,
+              <SafetyOutlined aria-hidden />,
               t('pages.settings.security.twoFactor'),
               isMobile,
             ),
@@ -326,7 +403,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
           },
           {
             key: '3',
-            label: catTabLabel(<ApiOutlined />, t('pages.nodes.apiToken'), isMobile),
+            label: catTabLabel(<ApiOutlined aria-hidden />, t('pages.nodes.apiToken'), isMobile),
             children: (
               <div className="api-token-section">
                 <div className="api-token-header">
@@ -335,7 +412,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
                     + {t('pages.settings.security.apiTokenNew') || 'New token'}
                   </Button>
                 </div>
-                <Spin spinning={apiTokensLoading}>
+                <Spin aria-live="off" spinning={apiTokensLoading}>
                   {!apiTokens.length && !apiTokensLoading && (
                     <Empty
                       description={t('pages.settings.security.apiTokenEmpty') || 'No tokens yet'}
@@ -345,7 +422,14 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
                     <div key={row.id} className={`api-token-row${row.enabled ? '' : ' disabled'}`}>
                       <div className="api-token-row-head">
                         <div className="api-token-name-wrap">
-                          <span className="api-token-name">{row.name}</span>
+                          <div className="api-token-name-line">
+                            <span id={`${uid}-token-${row.id}`} className="api-token-name">
+                              {row.name}
+                            </span>
+                            <Tag color={scopeMeta[row.scope].color}>
+                              {scopeMeta[row.scope].label}
+                            </Tag>
+                          </div>
                           <span className="api-token-created">
                             {formatTokenDate(row.createdAt)}
                           </span>
@@ -353,6 +437,7 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
                         <div className="api-token-actions">
                           <Switch
                             size="small"
+                            aria-labelledby={`${uid}-token-${row.id}`}
                             checked={row.enabled}
                             onChange={() => toggleTokenEnabled(row)}
                           />
@@ -385,8 +470,13 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
         onCancel={() => setCreateOpen(false)}
       >
         <Form layout="vertical">
-          <Form.Item label={t('pages.settings.security.apiTokenName') || 'Name'} required>
+          <Form.Item
+            label={t('pages.settings.security.apiTokenName') || 'Name'}
+            htmlFor={`${uid}-tokenName`}
+            required
+          >
             <Input
+              id={`${uid}-tokenName`}
               value={createName}
               maxLength={64}
               placeholder={
@@ -394,6 +484,21 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
               }
               onChange={(e) => setCreateName(e.target.value)}
               onPressEnter={confirmCreateToken}
+            />
+          </Form.Item>
+          <Form.Item
+            label={t('pages.settings.security.apiTokenScope')}
+            extra={scopeMeta[createScope].description}
+            required
+          >
+            <Select
+              aria-label={t('pages.settings.security.apiTokenScope')}
+              value={createScope}
+              options={(Object.keys(scopeMeta) as ApiTokenScope[]).map((scope) => ({
+                value: scope,
+                label: scopeMeta[scope].label,
+              }))}
+              onChange={setCreateScope}
             />
           </Form.Item>
         </Form>

@@ -2,55 +2,68 @@ package service
 
 import (
 	"strings"
+	"time"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
 	"github.com/GFW-knocker/3x-ui/v3/internal/util/common"
+	"github.com/GFW-knocker/3x-ui/v3/internal/xray"
 )
 
 // NodeView is the browser/API read contract for nodes. Credentials are
 // write-only: responses expose only whether a node has a token configured.
 type NodeView struct {
-	Id                  int      `json:"id" example:"1"`
-	Name                string   `json:"name" example:"edge-1"`
-	Remark              string   `json:"remark" example:"Primary edge"`
-	Scheme              string   `json:"scheme" example:"https"`
-	Address             string   `json:"address" example:"node.example.com"`
-	Port                int      `json:"port" example:"2053"`
-	BasePath            string   `json:"basePath" example:"/"`
-	HasApiToken         bool     `json:"hasApiToken" example:"true"`
-	Enable              bool     `json:"enable" example:"true"`
-	AllowPrivateAddress bool     `json:"allowPrivateAddress" example:"false"`
-	TlsVerifyMode       string   `json:"tlsVerifyMode" example:"verify"`
-	PinnedCertSha256    string   `json:"pinnedCertSha256" example:""`
-	InboundSyncMode     string   `json:"inboundSyncMode" example:"all"`
-	InboundTags         []string `json:"inboundTags" example:"[\"in-443-tcp\"]"`
-	OutboundTag         string   `json:"outboundTag" example:"direct"`
-	Guid                string   `json:"guid" example:"node-guid"`
-	Status              string   `json:"status" example:"online"`
-	LastHeartbeat       int64    `json:"lastHeartbeat" example:"1700000000"`
-	LatencyMs           int      `json:"latencyMs" example:"42"`
-	XrayVersion         string   `json:"xrayVersion" example:"25.10.31"`
-	PanelVersion        string   `json:"panelVersion" example:"v3.x.x"`
-	CpuPct              float64  `json:"cpuPct" example:"12.5"`
-	MemPct              float64  `json:"memPct" example:"45.2"`
-	UptimeSecs          uint64   `json:"uptimeSecs" example:"86400"`
-	NetUp               uint64   `json:"netUp" example:"2097152"`
-	NetDown             uint64   `json:"netDown" example:"1048576"`
-	LastError           string   `json:"lastError" example:""`
-	XrayState           string   `json:"xrayState" example:"running"`
-	XrayError           string   `json:"xrayError" example:""`
-	ConfigDirty         bool     `json:"configDirty" example:"false"`
-	ConfigDirtyAt       int64    `json:"configDirtyAt" example:"0"`
-	InboundCount        int      `json:"inboundCount" example:"3"`
-	ClientCount         int      `json:"clientCount" example:"25"`
-	OnlineCount         int      `json:"onlineCount" example:"5"`
-	ActiveCount         int      `json:"activeCount" example:"20"`
-	DisabledCount       int      `json:"disabledCount" example:"2"`
-	DepletedCount       int      `json:"depletedCount" example:"1"`
-	ParentGuid          string   `json:"parentGuid,omitempty" example:""`
-	Transitive          bool     `json:"transitive,omitempty" example:"false"`
-	CreatedAt           int64    `json:"createdAt" example:"1700000000"`
-	UpdatedAt           int64    `json:"updatedAt" example:"1700003600"`
+	Id                  int                  `json:"id" example:"1"`
+	Name                string               `json:"name" example:"edge-1"`
+	Remark              string               `json:"remark" example:"Primary edge"`
+	Scheme              string               `json:"scheme" example:"https"`
+	Address             string               `json:"address" example:"node.example.com"`
+	Port                int                  `json:"port" example:"2053"`
+	BasePath            string               `json:"basePath" example:"/"`
+	HasApiToken         bool                 `json:"hasApiToken" example:"true"`
+	Enable              bool                 `json:"enable" example:"true"`
+	AllowPrivateAddress bool                 `json:"allowPrivateAddress" example:"false"`
+	TlsVerifyMode       string               `json:"tlsVerifyMode" example:"verify"`
+	PinnedCertSha256    string               `json:"pinnedCertSha256" example:""`
+	InboundSyncMode     string               `json:"inboundSyncMode" example:"all"`
+	InboundTags         []string             `json:"inboundTags" example:"[\"in-443-tcp\"]"`
+	OutboundTag         string               `json:"outboundTag" example:"direct"`
+	Guid                string               `json:"guid" example:"node-guid"`
+	Status              string               `json:"status" example:"online"`
+	LastHeartbeat       int64                `json:"lastHeartbeat" example:"1700000000"`
+	HeartbeatAgeMillis  *int64               `json:"heartbeatAgeMillis,omitempty" example:"1250"`
+	LatencyMs           int                  `json:"latencyMs" example:"42"`
+	XrayVersion         string               `json:"xrayVersion" example:"25.10.31"`
+	PanelVersion        string               `json:"panelVersion" example:"v3.x.x"`
+	CpuPct              float64              `json:"cpuPct" example:"12.5"`
+	MemPct              float64              `json:"memPct" example:"45.2"`
+	UptimeSecs          uint64               `json:"uptimeSecs" example:"86400"`
+	UnavailableMetrics  []string             `json:"unavailableMetrics,omitempty"`
+	Telemetry           *model.NodeTelemetry `json:"telemetry,omitempty"`
+	NetUp               uint64               `json:"netUp" example:"2097152"`
+	NetDown             uint64               `json:"netDown" example:"1048576"`
+	LastError           string               `json:"lastError" example:""`
+	XrayState           string               `json:"xrayState" example:"running"`
+	XrayError           string               `json:"xrayError" example:""`
+	ConfigDirty         bool                 `json:"configDirty" example:"false"`
+	ConfigDirtyAt       int64                `json:"configDirtyAt" example:"0"`
+	SharedRouting       bool                 `json:"sharedRouting" example:"false"`
+	RoutingHash         string               `json:"routingHash" example:""`
+	RoutingError        string               `json:"routingError" example:""`
+	InboundCount        int                  `json:"inboundCount" example:"3"`
+	ClientCount         int                  `json:"clientCount" example:"25"`
+	OnlineCount         int                  `json:"onlineCount" example:"5"`
+	OnlineTotalCount    int                  `json:"onlineTotalCount" example:"9"`
+	ActiveCount         int                  `json:"activeCount" example:"20"`
+	DisabledCount       int                  `json:"disabledCount" example:"2"`
+	DepletedCount       int                  `json:"depletedCount" example:"1"`
+	ParentGuid          string               `json:"parentGuid,omitempty" example:""`
+	Transitive          bool                 `json:"transitive,omitempty" example:"false"`
+	Key                 string               `json:"key,omitempty" example:"node-guid"`
+	ParentKey           string               `json:"parentKey,omitempty" example:""`
+	CreatedAt           int64                `json:"createdAt" example:"1700000000"`
+	UpdatedAt           int64                `json:"updatedAt" example:"1700003600"`
+
+	OnlineObservation *xray.NodeOnlineObservation `json:"onlineObservation,omitempty"`
 }
 
 func toNodeView(n *model.Node) *NodeView {
@@ -82,6 +95,8 @@ func toNodeView(n *model.Node) *NodeView {
 		CpuPct:              n.CpuPct,
 		MemPct:              n.MemPct,
 		UptimeSecs:          n.UptimeSecs,
+		UnavailableMetrics:  n.UnavailableMetrics,
+		Telemetry:           liveNodeTelemetry(n, time.Now()),
 		NetUp:               n.NetUp,
 		NetDown:             n.NetDown,
 		LastError:           n.LastError,
@@ -89,16 +104,24 @@ func toNodeView(n *model.Node) *NodeView {
 		XrayError:           n.XrayError,
 		ConfigDirty:         n.ConfigDirty,
 		ConfigDirtyAt:       n.ConfigDirtyAt,
+		SharedRouting:       n.SharedRouting,
+		RoutingHash:         n.RoutingHash,
+		RoutingError:        n.RoutingError,
 		InboundCount:        n.InboundCount,
 		ClientCount:         n.ClientCount,
 		OnlineCount:         n.OnlineCount,
+		OnlineTotalCount:    n.OnlineTotalCount,
 		ActiveCount:         n.ActiveCount,
 		DisabledCount:       n.DisabledCount,
 		DepletedCount:       n.DepletedCount,
 		ParentGuid:          n.ParentGuid,
 		Transitive:          n.Transitive,
+		Key:                 n.Key,
+		ParentKey:           n.ParentKey,
 		CreatedAt:           n.CreatedAt,
 		UpdatedAt:           n.UpdatedAt,
+
+		OnlineObservation: n.OnlineObservation,
 	}
 }
 
@@ -114,22 +137,26 @@ func toNodeViews(nodes []*model.Node) []*NodeView {
 // only as input. On update, nil means keep the stored token; replacement and
 // clearing are explicit and mutually exclusive.
 type NodeMutationRequest struct {
-	Id                  int      `json:"id" form:"id"`
-	Name                string   `json:"name" form:"name" validate:"required"`
-	Remark              string   `json:"remark" form:"remark"`
-	Scheme              string   `json:"scheme" form:"scheme" validate:"omitempty,oneof=http https"`
-	Address             string   `json:"address" form:"address" validate:"required"`
-	Port                int      `json:"port" form:"port" validate:"gte=1,lte=65535"`
-	BasePath            string   `json:"basePath" form:"basePath"`
-	ApiToken            *string  `json:"apiToken,omitempty" form:"apiToken"`
-	ClearApiToken       bool     `json:"clearApiToken,omitempty" form:"clearApiToken"`
-	Enable              bool     `json:"enable" form:"enable"`
+	Id            int     `json:"id" form:"id"`
+	Name          string  `json:"name" form:"name" validate:"required"`
+	Remark        string  `json:"remark" form:"remark"`
+	Scheme        string  `json:"scheme" form:"scheme" validate:"omitempty,oneof=http https"`
+	Address       string  `json:"address" form:"address" validate:"required"`
+	Port          int     `json:"port" form:"port" validate:"gte=1,lte=65535"`
+	BasePath      string  `json:"basePath" form:"basePath"`
+	ApiToken      *string `json:"apiToken,omitempty" form:"apiToken"`
+	ClearApiToken bool    `json:"clearApiToken,omitempty" form:"clearApiToken"`
+	// Enable left out means true for a new node and no change for a saved one.
+	Enable              *bool    `json:"enable,omitempty" form:"enable" example:"true"`
 	AllowPrivateAddress bool     `json:"allowPrivateAddress" form:"allowPrivateAddress"`
 	TlsVerifyMode       string   `json:"tlsVerifyMode" form:"tlsVerifyMode" validate:"omitempty,oneof=verify skip pin mtls"`
 	PinnedCertSha256    string   `json:"pinnedCertSha256" form:"pinnedCertSha256"`
 	InboundSyncMode     string   `json:"inboundSyncMode" form:"inboundSyncMode" validate:"omitempty,oneof=all selected"`
 	InboundTags         []string `json:"inboundTags" form:"inboundTags"`
-	OutboundTag         string   `json:"outboundTag" form:"outboundTag"`
+	// KnownInboundTags is the inboundTags an edit started from. What the panel itself selected or dropped since then
+	// stays that way; without it, inboundTags replaces the whole selection.
+	KnownInboundTags []string `json:"knownInboundTags,omitempty" form:"knownInboundTags"`
+	OutboundTag      string   `json:"outboundTag" form:"outboundTag"`
 }
 
 func (r *NodeMutationRequest) validateCredentials(create bool) error {
@@ -156,13 +183,21 @@ func (r *NodeMutationRequest) validateCredentials(create bool) error {
 			return common.NewError("apiToken is required unless mtls is enabled")
 		}
 	}
-	if r.ClearApiToken && r.Enable && r.TlsVerifyMode != "mtls" {
+	if r.ClearApiToken && r.enabled(false) && r.TlsVerifyMode != "mtls" {
 		return common.NewError("disable the node or enable mtls before clearing its apiToken")
 	}
 	return nil
 }
 
-func (r *NodeMutationRequest) toNode() *model.Node {
+func (r *NodeMutationRequest) enabled(otherwise bool) bool {
+	if r.Enable == nil {
+		return otherwise
+	}
+	return *r.Enable
+}
+
+// toNode builds the node r describes; stored is the saved one, or nil when r adds a node.
+func (r *NodeMutationRequest) toNode(stored *model.Node) *model.Node {
 	n := &model.Node{
 		Id:                  r.Id,
 		Name:                r.Name,
@@ -171,7 +206,7 @@ func (r *NodeMutationRequest) toNode() *model.Node {
 		Address:             r.Address,
 		Port:                r.Port,
 		BasePath:            r.BasePath,
-		Enable:              r.Enable,
+		Enable:              r.enabled(stored == nil || stored.Enable),
 		AllowPrivateAddress: r.AllowPrivateAddress,
 		TlsVerifyMode:       r.TlsVerifyMode,
 		PinnedCertSha256:    r.PinnedCertSha256,

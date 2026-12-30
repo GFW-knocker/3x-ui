@@ -3,10 +3,15 @@ package sub
 import (
 	"encoding/base64"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"gorm.io/gorm"
+
+	"github.com/GFW-knocker/3x-ui/v3/internal/database"
+	"github.com/GFW-knocker/3x-ui/v3/internal/database/dbtest"
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
 )
 
@@ -313,6 +318,19 @@ func TestSearchKey_FoundInsideArray(t *testing.T) {
 	}
 	if got != "found" {
 		t.Fatalf("got %v, want found", got)
+	}
+}
+
+// A negative XMUX keep-alive turns the HTTP/2 idle ping off; the extra builder
+// must carry it through unchanged.
+func TestBuildXhttpExtraKeepsNegativeKeepAlive(t *testing.T) {
+	extra := buildXhttpExtra(map[string]any{
+		"path": "/xhttp",
+		"xmux": map[string]any{"hKeepAlivePeriod": float64(-1)},
+	})
+	xmux, ok := extra["xmux"].(map[string]any)
+	if !ok || xmux["hKeepAlivePeriod"] != float64(-1) {
+		t.Fatalf("xmux = %#v, want hKeepAlivePeriod -1", extra["xmux"])
 	}
 }
 
@@ -634,6 +652,36 @@ func TestBuildVmessLink(t *testing.T) {
 	}
 }
 
+// Xray drops cipherSuites under every uTLS fingerprint and reads an empty one as
+// chrome, so a vmess link with cs and no fingerprint must carry fp=unsafe.
+func TestBuildVmessLink_CipherSuitesPinUnsafeFingerprint(t *testing.T) {
+	cases := []struct {
+		name   string
+		obj    map[string]any
+		wantFp any
+	}{
+		{"cs with empty fp", map[string]any{"cs": "TLS_AES_128_GCM_SHA256", "fp": ""}, "unsafe"},
+		{"cs with no fp key", map[string]any{"cs": "TLS_AES_128_GCM_SHA256"}, "unsafe"},
+		{"cs with explicit fp", map[string]any{"cs": "TLS_AES_128_GCM_SHA256", "fp": "firefox"}, "firefox"},
+		{"no cs", map[string]any{"fp": ""}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(buildVmessLink(tc.obj), "vmess://"))
+			if err != nil {
+				t.Fatalf("base64 decode failed: %v", err)
+			}
+			var roundTrip map[string]any
+			if err := json.Unmarshal(decoded, &roundTrip); err != nil {
+				t.Fatalf("decoded payload is not JSON: %v", err)
+			}
+			if roundTrip["fp"] != tc.wantFp {
+				t.Fatalf("fp = %#v, want %#v", roundTrip["fp"], tc.wantFp)
+			}
+		})
+	}
+}
+
 func TestCloneVmessShareObj_CopiesEverythingByDefault(t *testing.T) {
 	base := map[string]any{
 		"v":    "2",
@@ -830,6 +878,35 @@ func TestApplyExternalProxyTLSParams_SetsPinnedPeerCert(t *testing.T) {
 	}
 }
 
+func TestApplyExternalProxyTLSParams_SetsCipherSuites(t *testing.T) {
+	params := map[string]string{"security": "tls"}
+	ep := map[string]any{
+		"dest":         "proxy.example.com",
+		"cipherSuites": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+	}
+
+	applyExternalProxyTLSParams(ep, params, "tls")
+
+	if params["cs"] != "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256" {
+		t.Fatalf("cs = %q, want TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", params["cs"])
+	}
+}
+
+func TestApplyShareTLSParams_SetsCipherSuites(t *testing.T) {
+	stream := map[string]any{
+		"security": "tls",
+		"tlsSettings": map[string]any{
+			"cipherSuites": "TLS_AES_128_GCM_SHA256",
+		},
+	}
+	params := map[string]string{}
+	applyShareTLSParams(stream, params)
+
+	if params["cs"] != "TLS_AES_128_GCM_SHA256" {
+		t.Fatalf("cs = %q, want TLS_AES_128_GCM_SHA256", params["cs"])
+	}
+}
+
 func TestApplyExternalProxyTLSObj_SetsPinnedPeerCert(t *testing.T) {
 	obj := map[string]any{"tls": "tls"}
 	ep := map[string]any{
@@ -859,39 +936,6 @@ func TestApplyExternalProxyTLSToStream_SetsPinnedPeerCert(t *testing.T) {
 	pins, ok := settings["pinnedPeerCertSha256"].([]any)
 	if !ok || len(pins) != 2 || pins[0] != "aa11" || pins[1] != "bb22" {
 		t.Fatalf("pinnedPeerCertSha256 = %v, want [aa11 bb22]", settings["pinnedPeerCertSha256"])
-	}
-}
-
-func TestApplyExternalProxyHysteriaParams_PinIsHexNormalized(t *testing.T) {
-	// base64 SHA-256 pin must come out as bare lowercase hex for Hysteria's
-	// pinSHA256, which other (pcs) protocols leave untouched.
-	params := map[string]string{"security": "tls", "sni": "server.example.com"}
-	ep := map[string]any{
-		"dest":                 "edge.example.com",
-		"pinnedPeerCertSha256": []any{"yEfdI5XQl4wHgLggHEsomosoFZfUfCdfLXfT+W2N6cQ="},
-	}
-
-	applyExternalProxyHysteriaParams(ep, params)
-
-	if params["pinSHA256"] != "c847dd2395d0978c0780b8201c4b289a8b281597d47c275f2d77d3f96d8de9c4" {
-		t.Fatalf("pinSHA256 = %q, want hex-normalized pin", params["pinSHA256"])
-	}
-	if _, ok := params["pcs"]; ok {
-		t.Fatalf("pcs must not be set for Hysteria, got %v", params)
-	}
-	if params["sni"] != "server.example.com" {
-		t.Fatalf("sni = %q, want inbound sni preserved (no override for Hysteria)", params["sni"])
-	}
-}
-
-func TestApplyExternalProxyHysteriaParams_NoPinLeavesMainPin(t *testing.T) {
-	params := map[string]string{"security": "tls", "pinSHA256": "deadbeef"}
-	ep := map[string]any{"dest": "edge.example.com"}
-
-	applyExternalProxyHysteriaParams(ep, params)
-
-	if params["pinSHA256"] != "deadbeef" {
-		t.Fatalf("pinSHA256 = %q, want main pin preserved when proxy has none", params["pinSHA256"])
 	}
 }
 
@@ -1181,6 +1225,52 @@ func TestMarshalFinalMask_KeepsUdpHopMask(t *testing.T) {
 	}
 }
 
+// xray-core 26.6 accepts sudoku as a UDP mask too; the link must not drop it from fm=.
+func TestMarshalFinalMask_KeepsSudokuUdpMask(t *testing.T) {
+	fm := map[string]any{
+		"udp": []any{map[string]any{"type": "sudoku", "settings": map[string]any{"password": "s3cr3t"}}},
+	}
+	out, ok := marshalFinalMask(fm)
+	if !ok {
+		t.Fatal("expected ok=true for a sudoku udp mask")
+	}
+	if want := `{"udp":[{"settings":{"password":"s3cr3t"},"type":"sudoku"}]}`; out != want {
+		t.Fatalf("marshalFinalMask = %s, want %s", out, want)
+	}
+}
+
+// A share link's fm= is what a client dials with; a udphop listed before another UDP mask
+// makes the core refuse every dial ("incorrect index"), so the link carries it last.
+func TestMarshalFinalMask_PutsUDPHopLast(t *testing.T) {
+	fm := map[string]any{"udp": []any{
+		map[string]any{"type": "udphop", "settings": map[string]any{"mode": "intervalRemote", "remotePorts": "20000-30000"}},
+		map[string]any{"type": "salamander", "settings": map[string]any{"password": "s3cr3t"}},
+	}}
+	out, ok := marshalFinalMask(fm)
+	want := `{"udp":[{"settings":{"password":"s3cr3t"},"type":"salamander"},{"settings":{"mode":"intervalRemote","remotePorts":"20000-30000"},"type":"udphop"}]}`
+	if !ok || out != want {
+		t.Fatalf("marshalFinalMask = %s, want %s", out, want)
+	}
+}
+
+// xray-core 26.12.22 (#7532) relays a client's UDP through "turn", which dials its own socket: the
+// core refuses it anywhere but last, and a hop range beside it has no socket left to rotate.
+func TestMarshalFinalMask_PutsTurnLastAndAlone(t *testing.T) {
+	turn := map[string]any{"type": "turn", "settings": map[string]any{"servers": []any{
+		map[string]any{"server": "turn.test:3478", "username": "u", "password": "p"},
+	}}}
+	fm := map[string]any{"udp": []any{
+		turn,
+		map[string]any{"type": "salamander", "settings": map[string]any{"password": "s3cr3t"}},
+		udpHopMask("20000-30000"),
+	}}
+	out, ok := marshalFinalMask(fm)
+	want := `{"udp":[{"settings":{"password":"s3cr3t"},"type":"salamander"},{"settings":{"servers":[{"password":"p","server":"turn.test:3478","username":"u"}]},"type":"turn"}]}`
+	if !ok || out != want {
+		t.Fatalf("marshalFinalMask = %s, want %s", out, want)
+	}
+}
+
 func TestHasFinalMaskContent(t *testing.T) {
 	if hasFinalMaskContent(nil) {
 		t.Fatal("nil should not count as content")
@@ -1193,7 +1283,7 @@ func TestHasFinalMaskContent(t *testing.T) {
 	}
 }
 
-func TestHysteriaPinHex(t *testing.T) {
+func TestCertPinHex(t *testing.T) {
 	const hexPin = "c847dd2395d0978c0780b8201c4b289a8b281597d47c275f2d77d3f96d8de9c4"
 
 	cases := []struct {
@@ -1220,8 +1310,8 @@ func TestHysteriaPinHex(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hysteriaPinHex(tc.in); got != tc.want {
-				t.Fatalf("hysteriaPinHex(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := certPinHex(tc.in); got != tc.want {
+				t.Fatalf("certPinHex(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -1337,5 +1427,72 @@ func TestGenHysteriaLinkKeepsHopPortsWithExternalProxy(t *testing.T) {
 		if !strings.Contains(link, "mport=20000-50000") {
 			t.Fatalf("external-proxy link lost the UDP hop range: %s", link)
 		}
+	}
+}
+
+func assertSubscriptionInboundLookupStartsFromSubscriber(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	var query string
+	var vars []any
+	const capture = "test:capture_subscription_inbounds"
+	if err := db.Callback().Query().After("gorm:query").Register(capture, func(tx *gorm.DB) {
+		if sql := tx.Statement.SQL.String(); strings.Contains(sql, "clients.sub_id") {
+			query, vars = sql, tx.Statement.Vars
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Callback().Query().Remove(capture) }()
+
+	if _, err := NewSubService("").loadInboundsBySubId("any-sub"); err != nil {
+		t.Fatalf("loadInboundsBySubId: %v", err)
+	}
+	if query == "" {
+		t.Fatal("the subscription inbound query was not issued")
+	}
+	var plan []struct{ Detail string }
+	if err := db.Raw("EXPLAIN QUERY PLAN "+query, vars...).Scan(&plan).Error; err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	const want = "SEARCH client_inbounds USING COVERING INDEX sqlite_autoindex_client_inbounds_1 (client_id=? AND inbound_id=?)"
+	var steps []string
+	for _, row := range plan {
+		if row.Detail == want {
+			return
+		}
+		steps = append(steps, row.Detail)
+	}
+	t.Fatalf("membership lookup is not by (client_id, inbound_id):\n%s", strings.Join(steps, "\n"))
+}
+
+// Every subscription fetch runs this lookup, so it must reach the memberships through the
+// subscriber: an index on client_inbounds led by inbound_id makes SQLite scan each inbound's instead.
+func TestSubscriptionInboundLookupStartsFromTheSubscriber(t *testing.T) {
+	initSubDB(t)
+	if database.IsPostgres() {
+		t.Skip("the plan shape is SQLite's; PostgreSQL plans from table statistics")
+	}
+	assertSubscriptionInboundLookupStartsFromSubscriber(t, database.GetDB())
+}
+
+func TestSubscriptionInboundLookupRecoversFromLegacySQLiteReverseIndex(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-reverse-index.db")
+	dbtest.InitDB(t, dbPath)
+	if database.IsPostgres() {
+		t.Skip("SQLite-only leftover index cleanup check")
+	}
+	if err := database.GetDB().Exec("CREATE INDEX idx_client_inbounds_inbound_client ON client_inbounds (inbound_id, client_id)").Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		database.CloseDB()
+		if err := database.InitDB(dbPath); err != nil {
+			t.Fatal(err)
+		}
+		db := database.GetDB()
+		if db.Migrator().HasIndex(&model.ClientInbound{}, "idx_client_inbounds_inbound_client") {
+			t.Fatal("reopen left idx_client_inbounds_inbound_client behind on SQLite")
+		}
+		assertSubscriptionInboundLookupStartsFromSubscriber(t, db)
 	}
 }

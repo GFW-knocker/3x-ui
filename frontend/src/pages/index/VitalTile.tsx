@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useId, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import { Card, theme } from 'antd';
 
@@ -7,19 +7,21 @@ import UsageRing from './UsageRing';
 import { mean, peak } from './useOverviewHistory';
 
 interface VitalTileProps {
+  available?: boolean;
   icon: ReactNode;
   label: string;
   percent: number;
   statusColor: string;
   detail: string;
-  footLeft: string;
-  footRight: string;
+  footLeft: ReactNode;
+  footRight: ReactNode;
   data: number[];
   isMobile: boolean;
   showRing?: boolean;
 }
 
 export default function VitalTile({
+  available = true,
   icon,
   label,
   percent,
@@ -32,6 +34,7 @@ export default function VitalTile({
   showRing = false,
 }: VitalTileProps) {
   const { token } = theme.useToken();
+  const labelId = useId();
   const meanColor = token.colorTextTertiary;
 
   const referenceLines = useMemo(
@@ -40,23 +43,31 @@ export default function VitalTile({
   );
 
   return (
-    <Card hoverable className="ov-tile" styles={{ body: { padding: 0 } }}>
+    <Card
+      hoverable
+      className="ov-tile"
+      styles={{ body: { padding: 0 } }}
+      role="group"
+      aria-labelledby={labelId}
+    >
       <div className="ov-tile-head">
         <span className="ov-tile-icon">{icon}</span>
-        <span className="ov-kicker">{label}</span>
-        {showRing && <UsageRing percent={percent} />}
+        <span className="ov-kicker" id={labelId}>
+          {label}
+        </span>
+        {showRing && available && <UsageRing percent={percent} />}
       </div>
 
       <div className="ov-tile-value">
-        <span className="ov-tile-number">{percent.toFixed(1)}</span>
-        <span className="ov-tile-unit">%</span>
+        <span className="ov-tile-number">{available ? percent.toFixed(1) : '—'}</span>
+        {available && <span className="ov-tile-unit">%</span>}
       </div>
 
-      <div className="ov-tile-detail">{detail}</div>
+      <div className="ov-tile-detail">{available ? detail : '—'}</div>
 
       <div className="ov-tile-foot">
-        <span>{footLeft}</span>
-        <span>{footRight}</span>
+        <span dir="auto">{available ? footLeft : '—'}</span>
+        <span dir="auto">{available ? footRight : '—'}</span>
       </div>
 
       <div className="ov-tile-chart">

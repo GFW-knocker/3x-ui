@@ -45,8 +45,8 @@ func TestGetLink_MvlessIsVlessUnderItsOwnScheme(t *testing.T) {
 	}
 }
 
-// renderSubscription serves one seeded inbound through the raw, JSON and Clash renderers.
-func renderSubscription(t *testing.T, protocol model.Protocol) (links, jsonOut, clash string) {
+// renderMvlessSubscription serves one seeded inbound through the raw, JSON and Clash renderers.
+func renderMvlessSubscription(t *testing.T, protocol model.Protocol) (links, jsonOut, clash string) {
 	t.Helper()
 	seedSubDB(t)
 	ib := seedSubInbound(t, "s1", "mv", 4460, 1, wsTLSStream)
@@ -61,7 +61,7 @@ func renderSubscription(t *testing.T, protocol model.Protocol) (links, jsonOut, 
 	if err != nil {
 		t.Fatalf("GetJson(%s): %v", protocol, err)
 	}
-	clash, _, err = NewSubClashService(false, "", NewSubService("")).GetClash("s1", "req.example.com")
+	clash, _, err = NewSubClashService(false, "", false, NewSubService("")).GetClash("s1", "req.example.com")
 	if err != nil {
 		t.Fatalf("GetClash(%s): %v", protocol, err)
 	}
@@ -69,8 +69,8 @@ func renderSubscription(t *testing.T, protocol model.Protocol) (links, jsonOut, 
 }
 
 func TestSubscription_MvlessInbound(t *testing.T) {
-	vlessLinks, vlessJSON, vlessClash := renderSubscription(t, model.VLESS)
-	mvLinks, mvJSON, mvClash := renderSubscription(t, model.MVLESS)
+	vlessLinks, vlessJSON, vlessClash := renderMvlessSubscription(t, model.VLESS)
+	mvLinks, mvJSON, mvClash := renderMvlessSubscription(t, model.MVLESS)
 
 	if !strings.HasPrefix(vlessLinks, "vless://") {
 		t.Fatalf("vless fixture produced no link: %q", vlessLinks)

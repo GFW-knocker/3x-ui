@@ -119,6 +119,34 @@ describe('rawInboundToFormValues', () => {
     const result = InboundFormSchema.safeParse(values);
     expect(result.success).toBe(true);
   });
+
+  it('keeps already stored signed keep-alive values through a save', () => {
+    const row = {
+      ...vlessRow,
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: {
+          path: '/app',
+          mode: 'auto',
+          enableXmux: true,
+          xmux: { hKeepAlivePeriod: -2 },
+        },
+        sockopt: { tcpKeepAliveIdle: -1, tcpKeepAliveInterval: -2 },
+      },
+    };
+    const values = rawInboundToFormValues(row);
+    expect(InboundFormSchema.safeParse(values).success).toBe(true);
+
+    const payload = formValuesToWirePayload(values);
+    const stream = JSON.parse(payload.streamSettings) as {
+      sockopt: Record<string, unknown>;
+      xhttpSettings: { xmux: Record<string, unknown> };
+    };
+    expect(stream.sockopt.tcpKeepAliveIdle).toBe(-1);
+    expect(stream.sockopt.tcpKeepAliveInterval).toBe(-2);
+    expect(stream.xhttpSettings.xmux.hKeepAlivePeriod).toBe(-2);
+  });
 });
 
 // Regression: wireguard (UDP-only) and tunnel (dokodemo-door) have no
@@ -188,6 +216,55 @@ describe('transportless streamSettings (wireguard / tunnel)', () => {
   });
 });
 
+describe('core transport names in a stored inbound', () => {
+  const save = (streamSettings: unknown) => {
+    const values = rawInboundToFormValues({ ...vlessRow, streamSettings });
+    const parsed = InboundFormSchema.parse(values);
+    return {
+      form: values.streamSettings as Record<string, unknown>,
+      wire: JSON.parse(formValuesToWirePayload(parsed).streamSettings) as Record<string, unknown>,
+    };
+  };
+
+  it('opens and saves a raw inbound as the panel tcp transport', () => {
+    const { form, wire } = save({
+      network: 'raw',
+      security: 'none',
+      rawSettings: { acceptProxyProtocol: true },
+    });
+    expect(form.network).toBe('tcp');
+    expect(wire).toEqual({
+      network: 'tcp',
+      security: 'none',
+      tcpSettings: { acceptProxyProtocol: true },
+    });
+  });
+
+  it('reads splithttp names on the separate download leg too', () => {
+    const { form } = save({
+      network: 'xhttp',
+      security: 'none',
+      splithttpSettings: {
+        path: '/up',
+        mode: 'packet-up',
+        downloadSettings: {
+          address: 'cdn.example.com',
+          port: 443,
+          method: 'splithttp',
+          splithttpSettings: { path: '/down' },
+        },
+      },
+    });
+    expect((form.xhttpSettings as Record<string, unknown>).path).toBe('/up');
+    expect((form.xhttpSettings as Record<string, unknown>).downloadSettings).toEqual({
+      address: 'cdn.example.com',
+      port: 443,
+      network: 'xhttp',
+      xhttpSettings: { path: '/down' },
+    });
+  });
+});
+
 describe('formValuesToWirePayload', () => {
   it('stringifies settings/streamSettings/sniffing with empty-array/default pruning', () => {
     const values = rawInboundToFormValues(vlessRow);
@@ -228,6 +305,56 @@ describe('formValuesToWirePayload', () => {
     expect(payload.sniffing).toBe('');
   });
 
+  // xray-core 26.10.31 (#7295): the XHTTP server reads h2Params; the form must not strip it.
+  it('keeps an XHTTP inbound h2Params set through JSON', () => {
+    const h2Params = { MaxConcurrentStreams: 512, MaxReadFrameSize: 1048576 };
+    const values = rawInboundToFormValues({
+      ...vlessRow,
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: { path: '/x', mode: 'auto', h2Params },
+      },
+    });
+    const payload = formValuesToWirePayload(values);
+    expect(JSON.parse(payload.streamSettings).xhttpSettings.h2Params).toEqual(h2Params);
+  });
+
+  // #7739: core reads this key case-insensitively, so a lowercase one must reach the form field.
+  it('lifts a lowercase h2Params maxReadFrameSize onto the key the form edits', () => {
+    const values = rawInboundToFormValues({
+      ...vlessRow,
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: { path: '/x', h2Params: { maxReadFrameSize: 16384, PingTimeout: 5 } },
+      },
+    });
+    const stream = values.streamSettings as unknown as {
+      xhttpSettings: { h2Params: Record<string, unknown> };
+    };
+    expect(stream.xhttpSettings.h2Params).toEqual({ MaxReadFrameSize: 16384, PingTimeout: 5 });
+  });
+
+  // The panel sorts keys before core reads them, so lowercase wins in either stored order.
+  it.each([
+    { MaxReadFrameSize: 1048576, maxReadFrameSize: 16384 },
+    { maxReadFrameSize: 16384, MaxReadFrameSize: 1048576 },
+  ])('keeps the h2Params frame size core would use for %j', (h2Params) => {
+    const values = rawInboundToFormValues({
+      ...vlessRow,
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: { path: '/x', h2Params },
+      },
+    });
+    const payload = formValuesToWirePayload(values);
+    expect(JSON.parse(payload.streamSettings).xhttpSettings.h2Params).toEqual({
+      MaxReadFrameSize: 16384,
+    });
+  });
+
   it('omits nodeId when null', () => {
     const values = rawInboundToFormValues({ ...vlessRow, nodeId: null });
     const payload = formValuesToWirePayload(values);
@@ -256,7 +383,7 @@ describe('formValuesToWirePayload', () => {
     // the wire payload prunes empty arrays and collapses disabled sniffing
     // to `{ enabled: false }`. Top-level scalars and the protocol picker
     // must still survive the round trip without loss.
-    const original = rawInboundToFormValues(vlessRow);
+    const original = rawInboundToFormValues({ ...vlessRow, preserveClientTraffic: true });
     const payload = formValuesToWirePayload(original);
     const replay = rawInboundToFormValues({
       port: payload.port,
@@ -274,6 +401,7 @@ describe('formValuesToWirePayload', () => {
       expiryTime: payload.expiryTime,
       trafficReset: payload.trafficReset,
       trafficResetDay: payload.trafficResetDay,
+      preserveClientTraffic: payload.preserveClientTraffic,
       lastTrafficResetTime: payload.lastTrafficResetTime,
       nodeId: payload.nodeId ?? null,
     });
@@ -284,6 +412,7 @@ describe('formValuesToWirePayload', () => {
     expect(replay.up).toBe(original.up);
     expect(replay.down).toBe(original.down);
     expect(replay.trafficResetDay).toBe(original.trafficResetDay);
+    expect(replay.preserveClientTraffic).toBe(true);
     expect(replay.streamSettings).toEqual(original.streamSettings);
   });
 
@@ -292,27 +421,18 @@ describe('formValuesToWirePayload', () => {
       rawInboundToFormValues({ ...vlessRow, trafficResetDay: undefined }).trafficResetDay,
     ).toBe(1);
   });
+
+  it('keeps the existing reset behavior for older inbounds', () => {
+    const values = rawInboundToFormValues(vlessRow);
+    expect(values.preserveClientTraffic).toBe(false);
+    expect(formValuesToWirePayload(values).preserveClientTraffic).toBe(false);
+  });
 });
 
 describe('excludeFromSub', () => {
-  it('DBInbound constructor preserves excludeFromSub from the API row', () => {
-    expect(new DBInbound({ excludeFromSub: true }).excludeFromSub).toBe(true);
-    expect(new DBInbound({ excludeFromSub: false }).excludeFromSub).toBe(false);
-  });
-
-  it('DBInbound defaults excludeFromSub to false when the API omits it', () => {
-    expect(new DBInbound({ protocol: 'vless' }).excludeFromSub).toBe(false);
-    expect(new DBInbound().excludeFromSub).toBe(false);
-  });
-
   it('rawInboundToFormValues reads excludeFromSub and defaults to false', () => {
     expect(rawInboundToFormValues({ ...vlessRow, excludeFromSub: true }).excludeFromSub).toBe(true);
     expect(rawInboundToFormValues(vlessRow).excludeFromSub).toBe(false);
-  });
-
-  it('formValuesToWirePayload includes excludeFromSub', () => {
-    const values = rawInboundToFormValues({ ...vlessRow, excludeFromSub: true });
-    expect(formValuesToWirePayload(values).excludeFromSub).toBe(true);
   });
 
   it('excludeFromSub survives raw → DBInbound → values → payload (the edit round-trip)', () => {
@@ -324,24 +444,9 @@ describe('excludeFromSub', () => {
 });
 
 describe('disableFlow', () => {
-  it('DBInbound constructor preserves disableFlow from the API row', () => {
-    expect(new DBInbound({ disableFlow: true }).disableFlow).toBe(true);
-    expect(new DBInbound({ disableFlow: false }).disableFlow).toBe(false);
-  });
-
-  it('DBInbound defaults disableFlow to false when the API omits it', () => {
-    expect(new DBInbound({ protocol: 'vless' }).disableFlow).toBe(false);
-    expect(new DBInbound().disableFlow).toBe(false);
-  });
-
   it('rawInboundToFormValues reads disableFlow and defaults to false', () => {
     expect(rawInboundToFormValues({ ...vlessRow, disableFlow: true }).disableFlow).toBe(true);
     expect(rawInboundToFormValues(vlessRow).disableFlow).toBe(false);
-  });
-
-  it('formValuesToWirePayload includes disableFlow', () => {
-    const values = rawInboundToFormValues({ ...vlessRow, disableFlow: true });
-    expect(formValuesToWirePayload(values).disableFlow).toBe(true);
   });
 
   it('disableFlow survives raw → DBInbound → values → payload (the edit round-trip)', () => {
@@ -362,12 +467,6 @@ describe('subSortIndex', () => {
     expect(rawInboundToFormValues({ ...vlessRow, subSortIndex: 5 }).subSortIndex).toBe(5);
     expect(rawInboundToFormValues({ ...vlessRow, subSortIndex: 0 }).subSortIndex).toBe(1);
     expect(rawInboundToFormValues({ ...vlessRow, subSortIndex: -10 }).subSortIndex).toBe(-10);
-  });
-
-  it('formValuesToWirePayload includes subSortIndex in the payload', () => {
-    const values = rawInboundToFormValues({ ...vlessRow, subSortIndex: 3 });
-    const payload = formValuesToWirePayload(values);
-    expect(payload.subSortIndex).toBe(3);
   });
 
   it('subSortIndex round-trips through raw → values → payload', () => {
@@ -461,7 +560,7 @@ describe('xhttp xmux maxConcurrency survives a load/re-save round-trip', () => {
     expect(xhttp.enableXmux).toBe(true);
     const xmux = xhttp.xmux as Record<string, unknown>;
     expect(xmux.maxConcurrency).toBe('1-2');
-    expect(xmux.maxConnections).toBe(0);
+    expect(xmux).not.toHaveProperty('maxConnections');
   });
 
   it('formValuesToWirePayload keeps maxConcurrency on an unedited re-save', () => {
@@ -471,4 +570,202 @@ describe('xhttp xmux maxConcurrency survives a load/re-save round-trip', () => {
     const xmux = stream.xhttpSettings.xmux as Record<string, unknown>;
     expect(xmux.maxConcurrency).toBe('1-2');
   });
+});
+
+describe('XHTTP separate download', () => {
+  const downloadSettings = {
+    address: 'download.example.org',
+    port: 443,
+    network: 'xhttp',
+    security: 'tls',
+    tlsSettings: { serverName: 'download.example.org', alpn: ['h2'] },
+    xhttpSettings: { path: '/down' },
+  };
+
+  it.each([
+    ['stream-one', downloadSettings, 'Separate download is incompatible with stream-one.'],
+    ['auto', { ...downloadSettings, network: 'tcp' }, 'Select XHTTP for the download transport.'],
+    [
+      'auto',
+      { ...downloadSettings, security: 'reality', realitySettings: { password: 'abc' } },
+      'Enter a 32-byte unpadded base64url REALITY public key.',
+    ],
+  ] as const)('rejects invalid separate download settings before save', (mode, download, why) => {
+    const form = rawInboundToFormValues({
+      ...vlessRow,
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: { mode, extra: { downloadSettings: download } },
+      },
+    });
+    const result = InboundFormSchema.safeParse(form);
+    expect(result.error?.issues.map((issue) => issue.message)).toEqual([why]);
+  });
+
+  it.each([true, false])('retains the entire download stream (wrapped=%s)', (wrapped) => {
+    const tuning = {
+      downloadSettings,
+      noGRPCHeader: true,
+      uplinkChunkSize: '512-1024',
+      scMinPostsIntervalMs: '60',
+      xmux: { maxConnections: 4 },
+    };
+    const advanced = { ...tuning, futureOption: { weights: [1, 2] } };
+    const xhttpSettings = { path: '/up', ...(wrapped ? { extra: advanced } : advanced) };
+    const stream = { network: 'xhttp', security: 'none', xhttpSettings };
+    const form = rawInboundToFormValues({ ...vlessRow, streamSettings: JSON.stringify(stream) });
+    const saved = JSON.parse(formValuesToWirePayload(InboundFormSchema.parse(form)).streamSettings);
+    expect(saved.xhttpSettings).toMatchObject({ path: '/up', ...advanced });
+  });
+});
+
+it.each([true, false])(
+  'saves an unrelated edit with numeric XHTTP ranges (wrapped=%s)',
+  (wrapped) => {
+    const ranges = {
+      xPaddingBytes: 512,
+      scMinPostsIntervalMs: 60,
+      scMaxEachPostBytes: 32768,
+      scStreamUpServerSecs: 25,
+      sessionIDLength: 12,
+      sessionIDTable: 'Base62',
+      xmux: { maxConcurrency: 4, hMaxRequestTimes: 700, hMaxReusableSecs: 2400 },
+    };
+    const form = rawInboundToFormValues({
+      ...vlessRow,
+      streamSettings: {
+        network: 'xhttp',
+        security: 'none',
+        xhttpSettings: wrapped ? { extra: ranges } : ranges,
+      },
+    });
+    const parsed = InboundFormSchema.parse({ ...form, remark: 'edited' });
+    const payload = formValuesToWirePayload(parsed);
+    expect(payload.remark).toBe('edited');
+    expect(JSON.parse(payload.streamSettings).xhttpSettings).toMatchObject({
+      xPaddingBytes: '512',
+      scMinPostsIntervalMs: '60',
+      scMaxEachPostBytes: '32768',
+      scStreamUpServerSecs: '25',
+      sessionIDLength: '12',
+      xmux: { maxConcurrency: 4, hMaxRequestTimes: 700, hMaxReusableSecs: 2400 },
+    });
+  },
+);
+
+it.each([true, false])(
+  'treats explicit null downloadSettings as disabled (wrapped=%s)',
+  (wrapped) => {
+    const tuning = { downloadSettings: null, xPaddingBytes: '200-300' };
+    const stream = {
+      network: 'xhttp',
+      security: 'none',
+      xhttpSettings: wrapped ? { extra: tuning } : tuning,
+    };
+    const form = rawInboundToFormValues({ ...vlessRow, streamSettings: JSON.stringify(stream) });
+    const parsed = InboundFormSchema.parse({ ...form, remark: 'edited' });
+    const saved = JSON.parse(formValuesToWirePayload(parsed).streamSettings);
+    expect(saved.xhttpSettings).not.toHaveProperty('downloadSettings');
+    expect(saved.xhttpSettings.xPaddingBytes).toBe('200-300');
+  },
+);
+
+// A config written by hand or through the API may use the spellings xray-core documents.
+describe('stream keys in the spelling of the core', () => {
+  function load(streamSettings: Record<string, unknown>) {
+    return rawInboundToFormValues({ ...vlessRow, streamSettings });
+  }
+  function save(streamSettings: Record<string, unknown>) {
+    const values = InboundFormSchema.parse(load(streamSettings));
+    return JSON.parse(formValuesToWirePayload(values).streamSettings);
+  }
+
+  it('shows and saves a REALITY target, clock tolerance and fingerprint', () => {
+    const reality = {
+      network: 'tcp',
+      security: 'reality',
+      realitySettings: {
+        dest: 8443,
+        maxTimeDiff: 60000,
+        serverNames: ['a.example'],
+        privateKey: 'k',
+        settings: { publicKey: 'p', fingerprint: 'unsafe' },
+      },
+    };
+    const shown = { target: '8443', maxTimediff: 60000, settings: { fingerprint: 'chrome' } };
+    expect(load(reality).streamSettings).toMatchObject({ realitySettings: shown });
+    expect(save(reality)).toMatchObject({ realitySettings: shown });
+  });
+
+  it('saves a socket block without adding or changing its congestion algorithm', () => {
+    const tcp = { network: 'tcp', security: 'none', tcpSettings: {} };
+    expect(save({ ...tcp, sockopt: { mark: 255 } }).sockopt).toEqual({ mark: 255 });
+    expect(save({ ...tcp, sockopt: { mark: 255, tcpCongestion: 'htcp' } }).sockopt).toEqual({
+      mark: 255,
+      tcpcongestion: 'htcp',
+    });
+  });
+});
+
+function savedSettings(protocol: string, settings: Record<string, unknown>) {
+  const form = rawInboundToFormValues({ port: 1080, protocol, settings });
+  return JSON.parse(formValuesToWirePayload(InboundFormSchema.parse(form)).settings);
+}
+
+describe('Mixed UDP address', () => {
+  it('leaves the key out when the field is blank, the core crashes on an empty one', () => {
+    expect(savedSettings('mixed', { auth: 'noauth', udp: true, ip: ' ' })).toEqual({
+      auth: 'noauth',
+      udp: true,
+    });
+    expect(savedSettings('mixed', { auth: 'noauth', udp: true })).not.toHaveProperty('ip');
+  });
+
+  it('keeps a stored loopback address', () => {
+    expect(savedSettings('mixed', { auth: 'noauth', udp: true, ip: '127.0.0.1' }).ip).toBe(
+      '127.0.0.1',
+    );
+  });
+});
+
+describe('settings.users, the name upstream examples use', () => {
+  const users = [{ user: 'alice', pass: 'secret' }];
+
+  it('keeps the accounts of a pasted HTTP or Mixed config', () => {
+    for (const protocol of ['http', 'mixed']) {
+      const pasted = InboundFormSchema.parse({ port: 1080, protocol, settings: { users } });
+      const saved = JSON.parse(formValuesToWirePayload(pasted).settings);
+      expect(saved.accounts).toEqual(users);
+      expect(saved).not.toHaveProperty('users');
+    }
+  });
+
+  it('lets accounts win, as the core does', () => {
+    const accounts = [{ user: 'bob', pass: 'other' }];
+    expect(savedSettings('http', { accounts, users }).accounts).toEqual(accounts);
+  });
+
+  it('shows the clients of an imported VLESS inbound', () => {
+    const client = (vlessRow.settings as { clients: { email: string }[] }).clients[0];
+    const form = rawInboundToFormValues({
+      ...vlessRow,
+      settings: { decryption: 'none', users: [client] },
+    });
+    expect((form.settings as { clients: unknown }).clients).toEqual([client]);
+  });
+});
+
+it.each(['http', 'mixed', 'tunnel'])('keeps the policy level of a %s inbound', (protocol) => {
+  expect(savedSettings(protocol, { userLevel: 3 }).userLevel).toBe(3);
+  expect(savedSettings(protocol, { userLevel: null })).not.toHaveProperty('userLevel');
+});
+
+// The core needs four numbers or more and divides by the second and fourth only.
+it('takes every VLESS testseed the core takes', () => {
+  const save = (testseed: number[]) =>
+    savedSettings('vless', { clients: [], decryption: 'none', testseed }).testseed;
+  expect(save([0, 1, 0, 1, 7])).toEqual([0, 1, 0, 1, 7]);
+  expect(() => save([900, 0, 900, 256])).toThrow();
+  expect(() => save([900, 500, 900])).toThrow();
 });

@@ -7,6 +7,7 @@ import (
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database"
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/json_util"
 )
 
 func wgTestSecretKey() string {
@@ -55,7 +56,7 @@ func seedWGInbound(t *testing.T, tag string, port int, clients []model.Client) {
 	}
 }
 
-func seedDualTunnelClient(t *testing.T, enabled bool, wgKeepAlive *int) string {
+func seedDualTunnelClient(t *testing.T, enabled bool, wgKeepAlive *model.KeepAliveValue) string {
 	t.Helper()
 	setupSettingTestDB(t)
 	db := database.GetDB()
@@ -93,11 +94,12 @@ func seedDualTunnelClient(t *testing.T, enabled bool, wgKeepAlive *int) string {
 
 	wgInbound := &model.Inbound{Tag: "wg-dual", Enable: true, Port: 51823, Protocol: model.WireGuard, Settings: string(wgSettings)}
 	awgInbound := &model.Inbound{Tag: "awg-dual", Enable: true, Port: 51824, Protocol: model.AmneziaWG, Settings: string(awgSettings)}
-	if err := db.Create(wgInbound).Error; err != nil {
-		t.Fatalf("create wg inbound: %v", err)
-	}
+	// The lower-id tunnel owns the shared record's peer fields: AmneziaWG first.
 	if err := db.Create(awgInbound).Error; err != nil {
 		t.Fatalf("create awg inbound: %v", err)
+	}
+	if err := db.Create(wgInbound).Error; err != nil {
+		t.Fatalf("create wg inbound: %v", err)
 	}
 
 	svc := ClientService{}
@@ -197,6 +199,40 @@ func TestGetXrayConfigWireGuardDisabledClientExcluded(t *testing.T) {
 	}
 }
 
+func TestGetXrayConfigWireGuardDevicesUseInboundIdentityAndParentLifecycle(t *testing.T) {
+	client := model.Client{
+		Email: "devices@wg.test", Enable: true, PublicKey: "primary", AllowedIPs: []string{"10.0.0.2/32"},
+		WireguardDevices: []model.WireguardDevice{{Id: "stale", Enable: true, PublicKey: "stale-shared-key", AllowedIPs: []string{"10.9.0.3/32"}}},
+	}
+	seedWGInbound(t, "wg-devices", 51829, []model.Client{client})
+	client.WireguardDevices = []model.WireguardDevice{
+		{Id: "phone", Enable: true, PublicKey: "phone-key", AllowedIPs: []string{"10.0.0.3/32"}},
+		{Id: "disabled", Enable: false, PublicKey: "disabled-key", AllowedIPs: []string{"10.0.0.4/32"}},
+	}
+	settings, err := json.Marshal(map[string]any{"secretKey": wgTestSecretKey(), "clients": []model.Client{client}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Model(&model.Inbound{}).Where("tag = ?", "wg-devices").Update("settings", string(settings)).Error; err != nil {
+		t.Fatal(err)
+	}
+	peers := wgPeerList(t, wgInboundEmittedSettings(t, "wg-devices"))
+	if len(peers) != 2 || peers[1]["publicKey"] != "phone-key" {
+		t.Fatalf("expected inbound-local primary and phone peers: %v", peers)
+	}
+	for _, peer := range peers {
+		if peer["email"] != client.Email {
+			t.Fatalf("lost common traffic attribution: %v", peer)
+		}
+	}
+	if err := database.GetDB().Model(&model.ClientRecord{}).Where("email = ?", client.Email).Update("enable", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if peers := wgPeerList(t, wgInboundEmittedSettings(t, "wg-devices")); len(peers) != 0 {
+		t.Fatalf("disabled parent retained device peers: %v", peers)
+	}
+}
+
 func TestGetXrayConfigWireGuardUsesInboundLocalTunnelFields(t *testing.T) {
 	email := seedDualTunnelClient(t, true, model.KeepAlivePtr(15))
 
@@ -204,8 +240,8 @@ func TestGetXrayConfigWireGuardUsesInboundLocalTunnelFields(t *testing.T) {
 	if err := database.GetDB().Where("email = ?", email).First(&shared).Error; err != nil {
 		t.Fatalf("read shared client: %v", err)
 	}
-	if shared.AllowedIPs != "10.8.1.5/32" || shared.PreSharedKey != "awg-psk" || shared.PublicKey != "pub-awg" || shared.KeepAlive != 25 {
-		t.Fatalf("test setup did not persist AmneziaWG last: allowedIPs=%q preSharedKey=%q publicKey=%q keepAlive=%d", shared.AllowedIPs, shared.PreSharedKey, shared.PublicKey, shared.KeepAlive)
+	if shared.AllowedIPs != "10.8.1.5/32" || shared.PreSharedKey != "awg-psk" || shared.PublicKey != "pub-awg" || shared.KeepAlive.Seconds() != 25 {
+		t.Fatalf("test setup did not persist AmneziaWG identity: allowedIPs=%q preSharedKey=%q publicKey=%q keepAlive=%d", shared.AllowedIPs, shared.PreSharedKey, shared.PublicKey, shared.KeepAlive.Seconds())
 	}
 
 	peers := wgPeerList(t, wgInboundEmittedSettings(t, "wg-dual"))
@@ -246,5 +282,37 @@ func TestGetXrayConfigWireGuardNoClientsEmitsEmptyPeers(t *testing.T) {
 	}
 	if len(peers) != 0 {
 		t.Fatalf("expected empty peers, got %v", peers)
+	}
+}
+
+// #6796: where the core would pick a kernel TUN it cannot set up (Docker, a sandboxed unit),
+// one WireGuard outbound aborts the whole start unless it is moved to the userspace TUN.
+func TestForceUserspaceWireGuardTun(t *testing.T) {
+	cases := []struct {
+		name, protocol, settings string
+	}{
+		{"kernel TUN requested", "wireguard", `{"noKernelTun":false,"mtu":1420}`},
+		{"kernel TUN by default, protocol cased like the core accepts", "WireGuard", `{"mtu":1420}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json_util.RawMessage(`[{"protocol":"freedom","tag":"direct","settings":{}},` +
+				`{"protocol":"` + tc.protocol + `","tag":"warp","settings":` + tc.settings + `}]`)
+			var outbounds []struct {
+				Settings map[string]any `json:"settings"`
+			}
+			if err := json.Unmarshal(forceUserspaceWireGuardTun(raw), &outbounds); err != nil {
+				t.Fatal(err)
+			}
+			if got := outbounds[1].Settings["noKernelTun"]; got != true {
+				t.Fatalf("wireguard noKernelTun = %v, want true", got)
+			}
+			if got := outbounds[1].Settings["mtu"]; got != float64(1420) {
+				t.Fatalf("wireguard mtu = %v, want the template's 1420 kept", got)
+			}
+			if _, ok := outbounds[0].Settings["noKernelTun"]; ok {
+				t.Fatalf("freedom outbound gained noKernelTun: %v", outbounds[0].Settings)
+			}
+		})
 	}
 }

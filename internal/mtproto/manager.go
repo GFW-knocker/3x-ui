@@ -10,12 +10,14 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
@@ -58,9 +60,12 @@ type Instance struct {
 	// fair-share algorithm; zero disables throttling.
 	ThrottleMaxConnections int
 
-	// PublicIPv4/PublicIPv6 pin the proxy's reachable address the Telegram
-	// middle proxy needs when clients carry advertising tags; they are omitted
-	// when empty so mtg auto-detects, and a change forces a restart.
+	// PendingHandshakesMaxPerIP caps unauthenticated handshakes held open by one
+	// client IP (mtg-multi >= 1.16.0); zero leaves the limit off.
+	PendingHandshakesMaxPerIP int
+
+	// PublicIPv4/PublicIPv6 are the address Telegram's middle proxy sees for ad-tagged clients.
+	// Empty leaves mtg on its socket's local address, wrong behind NAT; a change forces a restart.
 	PublicIPv4 string
 	PublicIPv6 string
 
@@ -93,6 +98,7 @@ func (inst Instance) structuralFingerprint() string {
 		strconv.Itoa(inst.FrontingPort),
 		strconv.FormatBool(inst.FrontingProxyProtocol),
 		strconv.Itoa(inst.ThrottleMaxConnections),
+		strconv.Itoa(inst.PendingHandshakesMaxPerIP),
 		strconv.FormatBool(inst.RouteThroughXray),
 		strconv.Itoa(inst.XrayRoutePort),
 		inst.PublicIPv4,
@@ -124,9 +130,22 @@ type Traffic struct {
 	Down  int64
 }
 
+// FrontedTraffic is what an mtg process relayed to its fronting target since the
+// previous scrape. No client owns these bytes; only the inbound does.
+type FrontedTraffic struct {
+	Tag  string
+	Up   int64
+	Down int64
+}
+
 type clientCounters struct {
 	up   int64
 	down int64
+}
+
+// since returns the growth over prev; a counter that went backwards counts as none.
+func (c clientCounters) since(prev clientCounters) (up, down int64) {
+	return max(c.up-prev.up, 0), max(c.down-prev.down, 0)
 }
 
 type managed struct {
@@ -134,15 +153,18 @@ type managed struct {
 	tag          string
 	structuralFP string
 	secretsFP    string
+	clientNames  map[string]struct{}
 	apiPort      int
 	apiToken     string
 	last         map[string]clientCounters
+	fronted      clientCounters
 }
 
 // Manager owns the set of running mtg processes keyed by inbound id.
 type Manager struct {
-	mu    sync.Mutex
-	procs map[int]*managed
+	credentialEpoch atomic.Uint64
+	mu              sync.Mutex
+	procs           map[int]*managed
 	// swept records that the one-time startup cleanup of orphaned mtg
 	// processes (survivors of a previous x-ui run) has already run.
 	swept bool
@@ -164,8 +186,9 @@ func GetManager() *Manager {
 // InstanceFromInbound derives a desired Instance from an mtproto inbound,
 // building one named secret per active client. Secrets are healed on save (see
 // normalizeMtprotoSecret) and by the migration, so they are read as-is here to
-// keep the fingerprint stable across reconciles. Returns false when the inbound
-// is not a usable mtproto inbound or has no active client secret to serve.
+// keep the fingerprint stable across reconciles; a client whose stored values
+// mtg could not parse is left out (see usableAdTag). Returns false when the
+// inbound is not a usable mtproto inbound or has no active client secret to serve.
 func InstanceFromInbound(ib *model.Inbound) (Instance, bool) {
 	if ib == nil || ib.Protocol != model.MTProto {
 		return Instance{}, false
@@ -179,13 +202,14 @@ func InstanceFromInbound(ib *model.Inbound) (Instance, bool) {
 			Port          int    `json:"port"`
 			ProxyProtocol bool   `json:"proxyProtocol"`
 		} `json:"domainFronting"`
-		PreferIP               string `json:"preferIp"`
-		ThrottleMaxConnections int    `json:"throttleMaxConnections"`
-		RouteThroughXray       bool   `json:"routeThroughXray"`
-		RouteXrayPort          int    `json:"routeXrayPort"`
-		PublicIPv4             string `json:"publicIpv4"`
-		PublicIPv6             string `json:"publicIpv6"`
-		Clients                []struct {
+		PreferIP                  string `json:"preferIp"`
+		ThrottleMaxConnections    int    `json:"throttleMaxConnections"`
+		PendingHandshakesMaxPerIP int    `json:"pendingHandshakesMaxPerIp"`
+		RouteThroughXray          bool   `json:"routeThroughXray"`
+		RouteXrayPort             int    `json:"routeXrayPort"`
+		PublicIPv4                string `json:"publicIpv4"`
+		PublicIPv6                string `json:"publicIpv6"`
+		Clients                   []struct {
 			Email      string `json:"email"`
 			Secret     string `json:"secret"`
 			AdTag      string `json:"adTag"`
@@ -199,15 +223,15 @@ func InstanceFromInbound(ib *model.Inbound) (Instance, bool) {
 	}
 	secrets := make([]SecretEntry, 0, len(parsed.Clients))
 	for _, c := range parsed.Clients {
-		if !c.Enable || c.Secret == "" || c.Email == "" {
+		if !c.Enable || c.Email == "" || !model.ValidMtprotoSecret(c.Secret) {
 			continue
 		}
 		entry := SecretEntry{Name: c.Email, Secret: c.Secret, AdTag: usableAdTag(c.AdTag)}
 		if c.TotalGB > 0 {
-			entry.QuotaBytes = c.TotalGB
+			entry.QuotaBytes = min(c.TotalGB, maxQuotaBytes)
 		}
 		if c.ExpiryTime > 0 {
-			entry.ExpiresUnix = c.ExpiryTime / 1000
+			entry.ExpiresUnix = min(c.ExpiryTime/1000, maxExpiresUnix)
 		}
 		secrets = append(secrets, entry)
 	}
@@ -215,22 +239,23 @@ func InstanceFromInbound(ib *model.Inbound) (Instance, bool) {
 		return Instance{}, false
 	}
 	return Instance{
-		Id:                     ib.Id,
-		Tag:                    ib.Tag,
-		Listen:                 ib.Listen,
-		Port:                   ib.Port,
-		Secrets:                secrets,
-		Debug:                  parsed.Debug,
-		ProxyProtocolListener:  parsed.ProxyProtocolListener,
-		PreferIP:               parsed.PreferIP,
-		FrontingIP:             parsed.DomainFronting.IP,
-		FrontingPort:           parsed.DomainFronting.Port,
-		FrontingProxyProtocol:  parsed.DomainFronting.ProxyProtocol,
-		ThrottleMaxConnections: parsed.ThrottleMaxConnections,
-		RouteThroughXray:       parsed.RouteThroughXray,
-		XrayRoutePort:          parsed.RouteXrayPort,
-		PublicIPv4:             strings.TrimSpace(parsed.PublicIPv4),
-		PublicIPv6:             strings.TrimSpace(parsed.PublicIPv6),
+		Id:                        ib.Id,
+		Tag:                       ib.Tag,
+		Listen:                    ib.Listen,
+		Port:                      ib.Port,
+		Secrets:                   secrets,
+		Debug:                     parsed.Debug,
+		ProxyProtocolListener:     parsed.ProxyProtocolListener,
+		PreferIP:                  parsed.PreferIP,
+		FrontingIP:                parsed.DomainFronting.IP,
+		FrontingPort:              parsed.DomainFronting.Port,
+		FrontingProxyProtocol:     parsed.DomainFronting.ProxyProtocol,
+		ThrottleMaxConnections:    parsed.ThrottleMaxConnections,
+		PendingHandshakesMaxPerIP: parsed.PendingHandshakesMaxPerIP,
+		RouteThroughXray:          parsed.RouteThroughXray,
+		XrayRoutePort:             parsed.RouteXrayPort,
+		PublicIPv4:                strings.TrimSpace(parsed.PublicIPv4),
+		PublicIPv6:                strings.TrimSpace(parsed.PublicIPv6),
 	}, true
 }
 
@@ -246,11 +271,20 @@ func usableAdTag(tag string) string {
 	return tag
 }
 
+// The largest limits mtg parses: its byte parser overflows just short of
+// MaxInt64 and RFC 3339 ends with the year 9999. Larger stored values are capped.
+const (
+	maxQuotaBytes  = int64(9_000_000_000_000_000_000)
+	maxExpiresUnix = int64(253402300799)
+)
+
 // Ensure starts the mtg process for an instance, or restarts it when its
 // configuration changed. A no-op when the desired process is already running.
 func (m *Manager) Ensure(inst Instance) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.credentialEpoch.Add(1)
+	defer m.credentialEpoch.Add(1)
 	m.sweepOrphansLocked()
 	return m.ensureLocked(inst)
 }
@@ -309,13 +343,21 @@ func (m *Manager) ensureLocked(inst Instance) error {
 			if applySecrets(cur.apiPort, cur.apiToken, inst) {
 				cur.tag = inst.Tag
 				cur.secretsFP = secFP
+				cur.clientNames = inst.clientNames()
 				logger.Infof("mtproto: applied secret update to inbound %d in place", inst.Id)
 				return nil
+			}
+			// An interrupted reload leaves either the old or new secrets loaded.
+			cur.secretsFP = ""
+			for name := range inst.clientNames() {
+				cur.clientNames[name] = struct{}{}
 			}
 			logger.Warningf("mtproto: live secret update unavailable for inbound %d, restarting", inst.Id)
 			fallthrough
 		case ensureRestart:
-			_ = cur.proc.Stop()
+			if err := cur.proc.Stop(); err != nil && cur.proc.IsRunning() {
+				return err
+			}
 			delete(m.procs, inst.Id)
 		}
 	}
@@ -340,6 +382,7 @@ func (m *Manager) ensureLocked(inst Instance) error {
 		tag:          inst.Tag,
 		structuralFP: structFP,
 		secretsFP:    secFP,
+		clientNames:  inst.clientNames(),
 		apiPort:      apiPort,
 		apiToken:     apiToken,
 		last:         map[string]clientCounters{},
@@ -348,12 +391,39 @@ func (m *Manager) ensureLocked(inst Instance) error {
 	return nil
 }
 
+func (inst Instance) clientNames() map[string]struct{} {
+	names := make(map[string]struct{}, len(inst.Secrets))
+	for _, secret := range inst.Secrets {
+		names[secret.Name] = struct{}{}
+	}
+	return names
+}
+
+// ClientPresence reports whether a managed process could still accept this client.
+func (m *Manager) ClientPresence(email string) (present, known bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, cur := range m.procs {
+		if cur.proc.IsRunning() {
+			if _, ok := cur.clientNames[email]; ok {
+				return true, true
+			}
+		}
+	}
+	return false, m.swept
+}
+
 // Remove stops and forgets the mtg process for an inbound id.
 func (m *Manager) Remove(id int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.credentialEpoch.Add(1)
+	defer m.credentialEpoch.Add(1)
 	if cur, ok := m.procs[id]; ok {
-		_ = cur.proc.Stop()
+		if err := cur.proc.Stop(); err != nil && cur.proc.IsRunning() {
+			logger.Warningf("mtproto: stopping inbound %d failed: %v", id, err)
+			return
+		}
 		delete(m.procs, id)
 		_ = os.Remove(configPathForID(id))
 		logger.Infof("mtproto: stopped mtg for inbound %d", id)
@@ -366,6 +436,8 @@ func (m *Manager) Remove(id int) {
 func (m *Manager) Reconcile(desired []Instance) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.credentialEpoch.Add(1)
+	defer m.credentialEpoch.Add(1)
 	m.sweepOrphansLocked()
 	want := make(map[int]struct{}, len(desired))
 	for _, inst := range desired {
@@ -373,7 +445,10 @@ func (m *Manager) Reconcile(desired []Instance) {
 	}
 	for id, cur := range m.procs {
 		if _, ok := want[id]; !ok {
-			_ = cur.proc.Stop()
+			if err := cur.proc.Stop(); err != nil && cur.proc.IsRunning() {
+				logger.Warningf("mtproto: stopping inbound %d failed: %v", id, err)
+				continue
+			}
 			delete(m.procs, id)
 			_ = os.Remove(configPathForID(id))
 		}
@@ -389,6 +464,8 @@ func (m *Manager) Reconcile(desired []Instance) {
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.credentialEpoch.Add(1)
+	defer m.credentialEpoch.Add(1)
 	for id, cur := range m.procs {
 		_ = cur.proc.Stop()
 		_ = os.Remove(configPathForID(id))
@@ -396,16 +473,17 @@ func (m *Manager) StopAll() {
 	}
 }
 
-// CollectTraffic scrapes each running mtg /stats endpoint and returns the
-// per-client byte deltas since the previous scrape, plus the emails of clients
-// with at least one live connection.
-func (m *Manager) CollectTraffic() ([]Traffic, []string) {
+// CollectTraffic scrapes each running mtg /stats endpoint for the byte deltas since the
+// previous scrape, per client and per inbound's fronted connections, and the online emails.
+// The returned tags identify inbounds whose scrape succeeded, including idle ones.
+func (m *Manager) CollectTraffic() ([]Traffic, []FrontedTraffic, []string, []string) {
 	type snap struct {
 		id       int
 		apiPort  int
 		apiToken string
 		tag      string
 		last     map[string]clientCounters
+		fronted  clientCounters
 	}
 	m.mu.Lock()
 	snaps := make([]snap, 0, len(m.procs))
@@ -415,22 +493,23 @@ func (m *Manager) CollectTraffic() ([]Traffic, []string) {
 		}
 		lastCopy := make(map[string]clientCounters, len(cur.last))
 		maps.Copy(lastCopy, cur.last)
-		snaps = append(snaps, snap{id: id, apiPort: cur.apiPort, apiToken: cur.apiToken, tag: cur.tag, last: lastCopy})
+		snaps = append(snaps, snap{id: id, apiPort: cur.apiPort, apiToken: cur.apiToken, tag: cur.tag, last: lastCopy, fronted: cur.fronted})
 	}
 	m.mu.Unlock()
 
 	var out []Traffic
-	var online []string
+	var fronted []FrontedTraffic
+	var online, observedTags []string
 	for _, s := range snaps {
-		users, ok := scrapeStats(s.apiPort, s.apiToken)
+		stats, ok := scrapeStats(s.apiPort, s.apiToken)
 		if !ok {
 			continue
 		}
-		newLast := make(map[string]clientCounters, len(users))
-		for email, u := range users {
-			up := u.BytesIn
-			down := u.BytesOut
-			newLast[email] = clientCounters{up: up, down: down}
+		observedTags = append(observedTags, s.tag)
+		newLast := make(map[string]clientCounters, len(stats.Users))
+		for email, u := range stats.Users {
+			now := u.counters()
+			newLast[email] = now
 			if u.Connections > 0 {
 				online = append(online, email)
 			}
@@ -438,27 +517,28 @@ func (m *Manager) CollectTraffic() ([]Traffic, []string) {
 			if !had {
 				continue
 			}
-			du := up - prev.up
-			dd := down - prev.down
-			if du < 0 {
-				du = 0
-			}
-			if dd < 0 {
-				dd = 0
-			}
-			if du > 0 || dd > 0 {
+			if du, dd := now.since(prev); du > 0 || dd > 0 {
 				out = append(out, Traffic{Tag: s.tag, Email: email, Up: du, Down: dd})
 			}
+		}
+		// mtg counts fronted bytes from zero at start, the same point this baseline begins.
+		frontedNow := stats.Fronting.counters()
+		if du, dd := frontedNow.since(s.fronted); du > 0 || dd > 0 {
+			fronted = append(fronted, FrontedTraffic{Tag: s.tag, Up: du, Down: dd})
 		}
 
 		m.mu.Lock()
 		if cur, ok := m.procs[s.id]; ok {
 			cur.last = newLast
+			cur.fronted = frontedNow
 		}
 		m.mu.Unlock()
 	}
-	return out, online
+	return out, fronted, online, observedTags
 }
+
+// CredentialEpoch changes around each credential inventory mutation.
+func (m *Manager) CredentialEpoch() uint64 { return m.credentialEpoch.Load() }
 
 func (m *Manager) HasRunning() bool {
 	m.mu.Lock()
@@ -523,7 +603,7 @@ func FreeLocalPort() (int, error) {
 // precede any [section] header in TOML, and [secrets] must be the final section
 // so trailing keys are not swallowed by another table. The layout is therefore:
 // top-level scalars (incl. api-bind-to and api-token), then [domain-fronting],
-// [network] and [throttle], then [secret-ad-tags] for clients overriding the
+// [network], [throttle] and [defense.pending-handshakes], then [secret-ad-tags] for clients overriding the
 // global advertising tag, and finally [secrets] with one named secret per
 // active client.
 func renderConfig(inst Instance, apiPort int, apiToken string) string {
@@ -548,7 +628,8 @@ func renderConfig(inst Instance, apiPort int, apiToken string) string {
 	if inst.PublicIPv6 != "" {
 		fmt.Fprintf(&b, "public-ipv6 = %q\n", inst.PublicIPv6)
 	}
-	if inst.FrontingIP != "" || inst.FrontingPort > 0 || inst.FrontingProxyProtocol {
+	requireSNIMatch := !frontsIntoOwnNetwork(inst.FrontingIP)
+	if inst.FrontingIP != "" || inst.FrontingPort > 0 || inst.FrontingProxyProtocol || requireSNIMatch {
 		b.WriteString("\n[domain-fronting]\n")
 		if inst.FrontingIP != "" {
 			fmt.Fprintf(&b, "host = %q\n", inst.FrontingIP)
@@ -559,6 +640,9 @@ func renderConfig(inst Instance, apiPort int, apiToken string) string {
 		if inst.FrontingProxyProtocol {
 			b.WriteString("proxy-protocol = true\n")
 		}
+		if requireSNIMatch {
+			b.WriteString("require-sni-match = true\n")
+		}
 	}
 	// When the inbound opts into Xray routing, mtg reaches Telegram through the
 	// loopback SOCKS bridge the panel injects into the running Xray config. mtg
@@ -568,6 +652,9 @@ func renderConfig(inst Instance, apiPort int, apiToken string) string {
 	}
 	if inst.ThrottleMaxConnections > 0 {
 		fmt.Fprintf(&b, "\n[throttle]\nmax-connections = %d\n", inst.ThrottleMaxConnections)
+	}
+	if inst.PendingHandshakesMaxPerIP > 0 {
+		fmt.Fprintf(&b, "\n[defense.pending-handshakes]\nmax-per-ip = %d\n", inst.PendingHandshakesMaxPerIP)
 	}
 	// Only clients present in [secrets] may appear here: mtg rejects a config
 	// whose [secret-ad-tags] names an unknown secret, so a disabled client's
@@ -602,6 +689,16 @@ func renderConfig(inst Instance, apiPort int, apiToken string) string {
 	return b.String()
 }
 
+// frontsIntoOwnNetwork reports whether the fronting target is the operator's own server.
+// Any other target answers by the stranger's SNI: a CDN there makes the inbound an open relay.
+func frontsIntoOwnNetwork(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
 func writeConfig(path string, inst Instance, apiPort int, apiToken string) error {
 	if err := os.MkdirAll(configDir(), 0o750); err != nil {
 		return err
@@ -616,6 +713,17 @@ type statsUser struct {
 	Connections int64 `json:"connections"`
 	BytesIn     int64 `json:"bytes_in"`
 	BytesOut    int64 `json:"bytes_out"`
+}
+
+func (u statsUser) counters() clientCounters {
+	return clientCounters{up: u.BytesIn, down: u.BytesOut}
+}
+
+// statsSnapshot is the part of mtg-multi's /stats the panel reads. Fronting counts the
+// connections relayed to the fronting target; a binary older than 1.17.0 omits it.
+type statsSnapshot struct {
+	Users    map[string]statsUser `json:"users"`
+	Fronting statsUser            `json:"fronting"`
 }
 
 type secretPutEntry struct {
@@ -700,26 +808,23 @@ func applySecrets(port int, token string, inst Instance) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// scrapeStats reads the mtg-multi /stats JSON API and returns the per-user
-// cumulative counters. Best-effort: an unreachable endpoint or unparseable body
-// yields ok=false.
-func scrapeStats(port int, token string) (map[string]statsUser, bool) {
+// scrapeStats reads the mtg-multi /stats JSON API. Best-effort: an unreachable
+// endpoint or unparseable body yields ok=false.
+func scrapeStats(port int, token string) (statsSnapshot, bool) {
 	client := http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/stats", port), nil)
 	if err != nil {
-		return nil, false
+		return statsSnapshot{}, false
 	}
 	authorize(req, token)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, false
+		return statsSnapshot{}, false
 	}
 	defer resp.Body.Close()
-	var parsed struct {
-		Users map[string]statsUser `json:"users"`
-	}
+	var parsed statsSnapshot
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, false
+		return statsSnapshot{}, false
 	}
-	return parsed.Users, true
+	return parsed, true
 }

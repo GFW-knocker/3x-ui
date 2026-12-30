@@ -98,7 +98,7 @@ type GatewayClient struct {
 	inboundService InboundProvider
 	xrayService    XrayRestartProvider
 	gatewayURL     string
-	egressProxyURL func() string
+	egressProxyURL func() (string, error)
 
 	mu      sync.Mutex
 	writeMu sync.Mutex // gorilla panics on concurrent writes; the ticker and op 1 replies both write
@@ -223,7 +223,11 @@ func (g *GatewayClient) connectAndListen(ctx context.Context) error {
 	cleanToken = strings.TrimSpace(cleanToken)
 
 	dialer := *websocket.DefaultDialer
-	if raw := g.egressProxyURL(); raw != "" {
+	raw, err := g.egressProxyURL()
+	if err != nil {
+		return err
+	}
+	if raw != "" {
 		proxyURL, err := url.Parse(raw)
 		if err != nil {
 			return fmt.Errorf("parse panel egress proxy: %w", err)
@@ -389,6 +393,11 @@ func (g *GatewayClient) handleMessage(ctx context.Context, msg MessageCreateData
 	if msg.Author.Bot {
 		return
 	}
+	end, ok := service.BeginDatabaseWork()
+	if !ok {
+		return
+	}
+	defer end()
 	channelID, err := g.settingService.GetDiscordChannelId()
 	if err != nil || strings.TrimSpace(channelID) == "" {
 		return
@@ -487,13 +496,7 @@ func (g *GatewayClient) sendStatus(ctx context.Context) {
 		hostname = "3x-ui"
 	}
 
-	days := status.Uptime / 86400
-	hours := (status.Uptime % 86400) / 3600
-
-	var onlines []string
-	if process := service.XrayProcess(); process != nil && process.IsRunning() {
-		onlines = process.GetOnlineClients()
-	}
+	onlines := (&service.InboundService{}).GetOnlineClients()
 
 	load1, load2, load3 := 0.0, 0.0, 0.0
 	if len(status.Loads) > 0 {
@@ -507,6 +510,12 @@ func (g *GatewayClient) sendStatus(ctx context.Context) {
 	}
 
 	tr := translator(g.settingService)
+	sentTraffic := common.FormatTraffic(int64(status.NetTraffic.Sent))
+	receivedTraffic := common.FormatTraffic(int64(status.NetTraffic.Recv))
+	if !status.MetricAvailable("netTraffic") {
+		sentTraffic = tr("pages.settings.networkTrafficUnavailable")
+		receivedTraffic = sentTraffic
+	}
 	embed := Embed{
 		Title:       tr("discord.commands.statusTitle"),
 		Description: tr("discord.commands.statusDescription", "Host=="+hostname),
@@ -515,13 +524,13 @@ func (g *GatewayClient) sendStatus(ctx context.Context) {
 		Fields: []EmbedField{
 			{Name: tr("discord.fields.panelVersion"), Value: config.GetPanelVersion(), Inline: true},
 			{Name: tr("discord.fields.xrayCore"), Value: fmt.Sprintf("%s (%s)", status.Xray.Version, status.Xray.State), Inline: true},
-			{Name: tr("pages.index.uptime"), Value: tr("discord.values.uptime", "Days=="+fmt.Sprint(days), "Hours=="+fmt.Sprint(hours)), Inline: true},
+			{Name: tr("pages.index.uptime"), Value: formatStatusUptime(status, tr), Inline: true},
 			{Name: tr("discord.fields.systemLoad"), Value: fmt.Sprintf("%.2f, %.2f, %.2f", load1, load2, load3), Inline: true},
 			{Name: tr("pages.index.memory"), Value: fmt.Sprintf("%s / %s", common.FormatTraffic(int64(status.Mem.Current)), common.FormatTraffic(int64(status.Mem.Total))), Inline: true},
 			{Name: tr("pages.index.historyTitleOnline"), Value: strconv.Itoa(len(onlines)), Inline: true},
 			{Name: tr("pages.index.historyTabConnections"), Value: fmt.Sprintf("TCP: %d | UDP: %d", status.TcpCount, status.UdpCount), Inline: true},
-			{Name: tr("pages.index.sent"), Value: common.FormatTraffic(int64(status.NetTraffic.Sent)), Inline: true},
-			{Name: tr("pages.index.received"), Value: common.FormatTraffic(int64(status.NetTraffic.Recv)), Inline: true},
+			{Name: tr("pages.index.totalSent"), Value: sentTraffic, Inline: true},
+			{Name: tr("pages.index.totalReceived"), Value: receivedTraffic, Inline: true},
 		},
 		Footer: &EmbedFooter{Text: tr("discord.footer")},
 	}
@@ -604,7 +613,7 @@ func (g *GatewayClient) sendUsage(ctx context.Context, email string) {
 				// Start After First Use stores the duration negated, so such a client is
 				// not unlimited: it starts counting down on its first connection.
 				case client.ExpiryTime < 0:
-					expireStr = fmt.Sprintf("%d %s", client.ExpiryTime/-86400000, tr("tgbot.days"))
+					expireStr = fmt.Sprintf("%s %s", common.FirstUseDays(client.ExpiryTime), tr("tgbot.days"))
 				}
 
 				totalLimitStr := tr("unlimited")
@@ -613,8 +622,8 @@ func (g *GatewayClient) sendUsage(ctx context.Context, email string) {
 				}
 
 				embed := Embed{
-					Title:       tr("discord.commands.usageTitle", "Email=="+client.Email),
-					Description: tr("discord.commands.usageDescription", "Remark=="+in.Remark, "Port=="+strconv.Itoa(in.Port)),
+					Title:       tr("discord.commands.usageTitle", "Email=="+escapeMarkdown(client.Email)),
+					Description: tr("discord.commands.usageDescription", "Remark=="+escapeMarkdown(in.Remark), "Port=="+strconv.Itoa(in.Port)),
 					Color:       color,
 					Timestamp:   time.Now().UTC().Format(time.RFC3339),
 					Fields: []EmbedField{
@@ -662,15 +671,17 @@ func (g *GatewayClient) sendInbounds(ctx context.Context) {
 		if !in.Enable {
 			state = tr("disabled")
 		}
+		// The template puts the protocol in a code span, where a backslash escapes
+		// nothing and only a backtick gets out.
 		val := tr("discord.values.inbound",
-			"Protocol=="+string(in.Protocol),
+			"Protocol=="+strings.ReplaceAll(string(in.Protocol), "`", "'"),
 			"Port=="+strconv.Itoa(in.Port),
 			"Clients=="+strconv.Itoa(len(in.ClientStats)),
 			"Up=="+common.FormatTraffic(in.Up),
 			"Down=="+common.FormatTraffic(in.Down),
 			"State=="+state,
 		)
-		fields = append(fields, cleanField(fmt.Sprintf("📍 %s", in.Remark), val, false))
+		fields = append(fields, markupField(fmt.Sprintf("📍 %s", escapeMarkdown(in.Remark)), val, false))
 	}
 
 	title := tr("discord.commands.inboundsTitle")

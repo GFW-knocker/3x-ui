@@ -1,5 +1,7 @@
+import { NativeSelect } from '@/components/form/NativeSelect';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Form, Input, InputNumber, Select, Switch } from 'antd';
+import { Form, Input, InputNumber, Switch } from 'antd';
 import { useFormContext, useWatch } from 'react-hook-form';
 
 import { HeaderMapEditor } from '@/components/form';
@@ -11,6 +13,7 @@ export default function HysteriaFields({
   settingsKey?: 'hysteriaSettings' | 'hytcpSettings';
 }) {
   const { t } = useTranslation();
+  const uid = useId();
   const MASQ_PATH = ['streamSettings', settingsKey, 'masquerade'];
   const { control, setValue } = useFormContext();
   const masq = useWatch({ control, name: `streamSettings.${settingsKey}.masquerade` }) as
@@ -35,8 +38,9 @@ export default function HysteriaFields({
         <InputNumber min={2} max={600} style={{ width: '100%' }} />
       </FormField>
 
-      <Form.Item label={t('pages.inbounds.form.masquerade')}>
+      <Form.Item htmlFor={`${uid}-masquerade`} label={t('pages.inbounds.form.masquerade')}>
         <Switch
+          id={`${uid}-masquerade`}
           checked={!!masq}
           onChange={(checked) =>
             setValue(
@@ -60,7 +64,7 @@ export default function HysteriaFields({
       {masq && (
         <>
           <FormField label={t('pages.inbounds.form.type')} name={[...MASQ_PATH, 'type']}>
-            <Select
+            <NativeSelect
               options={[
                 { value: '', label: 'default (404 page)' },
                 { value: 'proxy', label: 'proxy (reverse proxy)' },

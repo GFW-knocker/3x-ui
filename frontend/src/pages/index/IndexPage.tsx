@@ -29,6 +29,8 @@ import ThroughputCard from './ThroughputCard';
 import ConnectionsCard from './ConnectionsCard';
 import SystemStrip from './SystemStrip';
 import { mean, peak, useOverviewHistory } from './useOverviewHistory';
+import { OVERVIEW_RANGES } from './OverviewRangeSelect';
+import type { OverviewRange } from './OverviewRangeSelect';
 import type { PanelUpdateInfo } from './PanelUpdateModal';
 const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
 const PanelUpdateModal = lazy(() => import('./PanelUpdateModal'));
@@ -40,6 +42,24 @@ const XrayLogModal = lazy(() => import('./XrayLogModal'));
 const AmneziaWGLogModal = lazy(() => import('./AmneziaWGLogModal'));
 const VersionModal = lazy(() => import('./VersionModal'));
 import './IndexPage.css';
+
+function metricFoot(label: string, value: string) {
+  return (
+    <>
+      <span>{label}</span>
+      <bdi>{value}</bdi>
+    </>
+  );
+}
+
+function readHistoryRange(key: string): OverviewRange {
+  try {
+    const saved = localStorage.getItem(key);
+    return OVERVIEW_RANGES.find((range) => String(range) === saved) ?? 2;
+  } catch {
+    return 2;
+  }
+}
 
 export default function IndexPage() {
   const { t } = useTranslation();
@@ -75,7 +95,17 @@ export default function IndexPage() {
   const [loading, setLoading] = useState(false);
   const [loadingTip, setLoadingTip] = useState(t('loading'));
 
-  const history = useOverviewHistory(status, fetched && !fetchError);
+  const historyRangeKey = '3x-ui:overview-range:' + (basePath || '/');
+  const [historyRange, setHistoryRange] = useState(() => readHistoryRange(historyRangeKey));
+  const changeHistoryRange = (range: OverviewRange) => {
+    setHistoryRange(range);
+    try {
+      localStorage.setItem(historyRangeKey, String(range));
+    } catch {
+      // A blocked browser store should still allow changes for this visit.
+    }
+  };
+  const history = useOverviewHistory(status, fetched && !fetchError, historyRange);
 
   useEffect(() => {
     HttpUtil.post<{ accessLogEnable?: boolean; devChannelEnable?: boolean }>(
@@ -173,6 +203,7 @@ export default function IndexPage() {
         <Layout className="content-shell">
           <Layout.Content className="content-area">
             <Spin
+              aria-live="off"
               spinning={loading || !fetched}
               delay={200}
               description={loading ? loadingTip : t('loading')}
@@ -200,6 +231,8 @@ export default function IndexPage() {
                     panelVersion={displayVersion}
                     latestVersion={panelUpdateInfo.latestVersion}
                     updateAvailable={panelUpdateInfo.updateAvailable}
+                    historyRange={historyRange}
+                    onHistoryRangeChange={changeHistoryRange}
                     onStopXray={stopXray}
                     onRestartXray={restartXray}
                     onOpenLogs={() => setLogsOpen(true)}
@@ -224,49 +257,83 @@ export default function IndexPage() {
 
                   <div className="ov-vitals">
                     <VitalTile
-                      icon={<DashboardOutlined />}
+                      icon={<DashboardOutlined aria-hidden />}
                       label={t('pages.index.cpu')}
+                      available={status.metricAvailable('cpu')}
                       percent={status.cpu.percent}
                       statusColor={status.cpu.color}
-                      detail={`${CPUFormatter.cpuCoreFormat(status.cpuCores)} / ${status.logicalPro}T · ${CPUFormatter.cpuSpeedFormat(status.cpuSpeedMhz)}`}
-                      footLeft={`${t('pages.index.avg')} ${mean(history.series.cpu).toFixed(0)}%`}
-                      footRight={`${t('pages.index.peak')} ${peak(history.series.cpu).toFixed(0)}%`}
+                      detail={
+                        status.resourceScope === 'container'
+                          ? `${status.logicalPro} vCPU`
+                          : CPUFormatter.cpuSpecFormat(
+                              status.cpuCores,
+                              status.logicalPro,
+                              status.cpuSpeedMhz,
+                            )
+                      }
+                      footLeft={metricFoot(
+                        t('pages.index.avg'),
+                        `${mean(history.series.cpu).toFixed(0)}%`,
+                      )}
+                      footRight={metricFoot(
+                        t('pages.index.peak'),
+                        `${peak(history.series.cpu).toFixed(0)}%`,
+                      )}
                       data={history.series.cpu}
                       isMobile={isMobile}
                       showRing
                     />
                     <VitalTile
-                      icon={<DatabaseOutlined />}
+                      icon={<DatabaseOutlined aria-hidden />}
                       label={t('pages.index.memory')}
                       percent={status.mem.percent}
                       statusColor={status.mem.color}
                       detail={`${SizeFormatter.sizeFormat(status.mem.current)} / ${SizeFormatter.sizeFormat(status.mem.total)}`}
-                      footLeft={`${t('pages.index.avg')} ${mean(history.series.mem).toFixed(0)}%`}
-                      footRight={`${t('pages.index.peak')} ${peak(history.series.mem).toFixed(0)}%`}
+                      footLeft={metricFoot(
+                        t('pages.index.avg'),
+                        `${mean(history.series.mem).toFixed(0)}%`,
+                      )}
+                      footRight={metricFoot(
+                        t('pages.index.peak'),
+                        `${peak(history.series.mem).toFixed(0)}%`,
+                      )}
                       data={history.series.mem}
                       isMobile={isMobile}
                       showRing
                     />
                     <VitalTile
-                      icon={<SwapOutlined />}
+                      icon={<SwapOutlined aria-hidden />}
                       label={t('pages.index.swap')}
+                      available={status.metricAvailable('swap')}
                       percent={status.swap.percent}
                       statusColor={status.swap.color}
                       detail={`${SizeFormatter.sizeFormat(status.swap.current)} / ${SizeFormatter.sizeFormat(status.swap.total)}`}
-                      footLeft={`${t('pages.index.avg')} ${mean(history.series.swap).toFixed(1)}%`}
-                      footRight={`${t('pages.index.peak')} ${peak(history.series.swap).toFixed(0)}%`}
+                      footLeft={metricFoot(
+                        t('pages.index.avg'),
+                        `${mean(history.series.swap).toFixed(1)}%`,
+                      )}
+                      footRight={metricFoot(
+                        t('pages.index.peak'),
+                        `${peak(history.series.swap).toFixed(0)}%`,
+                      )}
                       data={history.series.swap}
                       isMobile={isMobile}
                       showRing
                     />
                     <VitalTile
-                      icon={<HddOutlined />}
+                      icon={<HddOutlined aria-hidden />}
                       label={t('pages.index.storage')}
                       percent={status.disk.percent}
                       statusColor={status.disk.color}
                       detail={`${SizeFormatter.sizeFormat(status.disk.current)} / ${SizeFormatter.sizeFormat(totalDisk)}`}
-                      footLeft={`${t('pages.index.free')} ${SizeFormatter.sizeFormat(freeDisk)}`}
-                      footRight={`${t('pages.index.avg')} ${mean(history.series.diskUsage).toFixed(1)}%`}
+                      footLeft={metricFoot(
+                        t('pages.index.free'),
+                        SizeFormatter.sizeFormat(freeDisk),
+                      )}
+                      footRight={metricFoot(
+                        t('pages.index.avg'),
+                        `${mean(history.series.diskUsage).toFixed(1)}%`,
+                      )}
                       data={history.series.diskUsage}
                       isMobile={isMobile}
                       showRing
@@ -352,14 +419,13 @@ export default function IndexPage() {
             open={configTextOpen}
             title={t('pages.index.config')}
             width={isMobile ? '100%' : 900}
-            style={isMobile ? { top: 20, maxWidth: 'calc(100vw - 16px)' } : { top: 20 }}
             onCancel={() => setConfigTextOpen(false)}
             footer={[
               <Button
                 key="download"
                 onClick={downloadConfig}
                 size={isMobile ? 'small' : 'middle'}
-                icon={<CloudDownloadOutlined />}
+                icon={<CloudDownloadOutlined aria-hidden />}
               >
                 {isMobile ? 'Download' : 'config.json'}
               </Button>,
@@ -368,7 +434,7 @@ export default function IndexPage() {
                 type="primary"
                 onClick={copyConfig}
                 size={isMobile ? 'small' : 'middle'}
-                icon={<CopyOutlined />}
+                icon={<CopyOutlined aria-hidden />}
               >
                 Copy
               </Button>,

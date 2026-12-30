@@ -24,6 +24,33 @@ func TestParseVmessLink(t *testing.T) {
 	}
 }
 
+func TestParseVmessLinkBase64Alphabets(t *testing.T) {
+	raw := []byte(`{"v":"2","ps":"a?>","add":"1.2.3.4","port":443,"id":"uuid","net":"ws","path":"/?","tls":"tls"}`)
+	if padded := base64.URLEncoding.EncodeToString(raw); !strings.ContainsAny(padded, "-_") || !strings.HasSuffix(padded, "=") {
+		t.Fatalf("test object must encode to URL-safe characters with padding, got %s", padded)
+	}
+	cases := []struct {
+		name string
+		b64  string
+	}{
+		{"standard", base64.StdEncoding.EncodeToString(raw)},
+		{"standard unpadded", base64.RawStdEncoding.EncodeToString(raw)},
+		{"url-safe", base64.URLEncoding.EncodeToString(raw)},
+		{"url-safe unpadded", base64.RawURLEncoding.EncodeToString(raw)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := ParseLink("vmess://" + c.b64)
+			if err != nil {
+				t.Fatalf("parse %s: %v", c.b64, err)
+			}
+			if res.Outbound["tag"] != "a?>" {
+				t.Errorf("tag = %v, want %q", res.Outbound["tag"], "a?>")
+			}
+		})
+	}
+}
+
 func TestLinkIdentityKeepsTLSServerName(t *testing.T) {
 	a, errA := ParseLink("vless://uuid@1.2.3.4:443?type=ws&security=tls&sni=a.example.com#node")
 	b, errB := ParseLink("vless://uuid@1.2.3.4:443?type=ws&security=tls&sni=b.example.com#node")
@@ -103,6 +130,18 @@ func TestParseLink_UpgradesLegacyXdnsFinalMask(t *testing.T) {
 	want := `{"udp":[{"settings":{"domains":[{"edns0":1232,"names":["t.example.com"],"types":[16]}],"resolvers":[{"addrs":["udp://8.8.8.8:53"]}]},"type":"xdns"}]}`
 	if string(got) != want {
 		t.Fatalf("imported finalmask\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// xray-core 26.12.22 (#7564) refuses "brutal" on XHTTP; a link from an older panel still says so.
+func TestParseLink_ReplacesBrutalOnXhttp(t *testing.T) {
+	res, err := ParseLink("vless://uuid@1.2.3.4:443?type=xhttp&security=none&fm=" + url.QueryEscape(`{"quicParams":{"congestion":"brutal"}}`) + "#h3")
+	if err != nil {
+		t.Fatalf("ParseLink: %v", err)
+	}
+	stream, _ := res.Outbound["streamSettings"].(map[string]any)
+	if got, _ := json.Marshal(stream["finalmask"]); string(got) != `{"quicParams":{"congestion":"bbr"}}` {
+		t.Fatalf("finalmask = %s, want bbr congestion", got)
 	}
 }
 
@@ -199,6 +238,79 @@ func hopPorts(t *testing.T, res *ParseResult) (string, bool) {
 	}
 	ports, _ := settings["remotePorts"].(string)
 	return ports, true
+}
+
+func TestParseHysteria2_Auth(t *testing.T) {
+	cases := []struct {
+		name string
+		link string
+		want string
+	}{
+		{"userpass keeps the password", "hysteria2://user:p%40ss@example.test:443/?sni=example.test#x", "user:p@ss"},
+		{"plain auth stays as is", "hysteria2://p%40ss@example.test:443/?sni=example.test#x", "p@ss"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := ParseLink(c.link)
+			if err != nil {
+				t.Fatalf("parse hysteria2: %v", err)
+			}
+			stream, _ := res.Outbound["streamSettings"].(map[string]any)
+			hysteria, _ := stream["hysteriaSettings"].(map[string]any)
+			if got := hysteria["auth"]; got != c.want {
+				t.Errorf("auth = %v, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Passwords and ids are free-form: the subscription escapes them, hysteria2 and trojan as a
+// query does and vless with the WHATWG userinfo set, and the import has to read them back.
+func TestParseLinkReadsEscapedCredentials(t *testing.T) {
+	cases := []struct{ want, queryEscaped, vlessEscaped string }{
+		{"a@b", "a%40b", "a%40b"},
+		{"p/w", "p%2Fw", "p%2Fw"},
+		{"h#1", "h%231", "h%231"},
+		{"u:p", "u%3Ap", "u%3Ap"},
+		{"a b", "a%20b", "a%20b"},
+		{"p@ss/w+rd=", "p%40ss%2Fw%2Brd%3D", "p%40ss%2Fw+rd%3D"},
+	}
+	const at = "@203.0.113.9:8443?"
+	for _, c := range cases {
+		t.Run(c.want, func(t *testing.T) {
+			for _, link := range []string{
+				"hysteria2://" + c.queryEscaped + at + "alpn=h3&security=tls&sni=example.test#n",
+				"trojan://" + c.queryEscaped + at + "security=none&type=tcp#n",
+				"vless://" + c.vlessEscaped + at + "encryption=none&security=none&type=tcp#n",
+			} {
+				res, err := ParseLink(link)
+				if err != nil {
+					t.Fatalf("ParseLink(%s): %v", link, err)
+				}
+				var got any
+				settings := res.Outbound["settings"].(map[string]any)
+				switch res.Outbound["protocol"] {
+				case "hysteria":
+					got = streamSub(t, res, "hysteriaSettings")["auth"]
+				case "trojan":
+					got = settings["password"]
+				case "vless":
+					got = settings["id"]
+				}
+				if got != c.want {
+					t.Errorf("%s: credential = %v, want %q", link, got, c.want)
+				}
+			}
+		})
+	}
+}
+
+func TestParseVmessRefusesRealityWithoutPublicKey(t *testing.T) {
+	body := `{"v":"2","ps":"n","add":"203.0.113.9","port":443,"id":"u","net":"grpc","tls":"reality","sid":"ab","sni":"r.test"}`
+	_, err := ParseLink("vmess://" + base64.StdEncoding.EncodeToString([]byte(body)))
+	if err == nil || err.Error() != "vmess REALITY link missing public key" {
+		t.Fatalf("err = %v, want the missing public key refusal", err)
+	}
 }
 
 func TestParseHysteria2_Obfs(t *testing.T) {
@@ -304,9 +416,9 @@ func TestParseHysteria2_Mport(t *testing.T) {
 			wantHop:   true,
 		},
 		{
-			name:      "legacy fm quicParams.udpHop no longer suppresses mport",
+			name:      "legacy fm quicParams.udpHop is upgraded and wins over mport like the mask",
 			query:     "mport=1-2&fm=" + url.QueryEscape(`{"quicParams":{"udpHop":{"ports":"30000-40000","interval":"7-9"}}}`),
-			wantPorts: "1-2",
+			wantPorts: "30000-40000",
 			wantHop:   true,
 		},
 	}
@@ -322,6 +434,53 @@ func TestParseHysteria2_Mport(t *testing.T) {
 			}
 			if ports != c.wantPorts {
 				t.Errorf("hop ports: got %q, want %q", ports, c.wantPorts)
+			}
+		})
+	}
+}
+
+// The URI scheme lets the port itself be a hop list, which url.Parse refuses as a port:
+// https://v2.hysteria.network/docs/developers/URI-Scheme/
+func TestParseHysteria2_MultiPortAuthority(t *testing.T) {
+	cases := []struct {
+		name      string
+		link      string
+		wantHost  string
+		wantPort  int
+		wantPorts string
+	}{
+		{"port and range", "hysteria2://letmein@example.com:123,5000-6000/?insecure=1&sni=real.example.com#n", "example.com", 123, "123,5000-6000"},
+		{"range only, no slash", "hy2://letmein@example.com:5000-6000?sni=real.example.com#n", "example.com", 5000, "5000-6000"},
+		{"reversed range", "hy2://letmein@example.com:6000-5000/#n", "example.com", 5000, "5000-6000"},
+		{"IPv6 host", "hy2://letmein@[2001:db8::1]:5000-6000/#n", "2001:db8::1", 5000, "5000-6000"},
+		{"mport names the hop ports", "hy2://letmein@example.com:123,5000-6000/?mport=7000-8000#n", "example.com", 123, "7000-8000"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := ParseLink(c.link)
+			if err != nil {
+				t.Fatalf("parse hysteria2: %v", err)
+			}
+			settings, _ := res.Outbound["settings"].(map[string]any)
+			if settings["address"] != c.wantHost || settings["port"] != c.wantPort {
+				t.Errorf("server = %v:%v, want %s:%d", settings["address"], settings["port"], c.wantHost, c.wantPort)
+			}
+			if ports, _ := hopPorts(t, res); ports != c.wantPorts {
+				t.Errorf("hop ports = %q, want %q", ports, c.wantPorts)
+			}
+			if auth := streamSub(t, res, "hysteriaSettings")["auth"]; auth != "letmein" {
+				t.Errorf("auth = %v, want letmein", auth)
+			}
+		})
+	}
+}
+
+// A typo in the list must fail the import, not become a node that hops over other ports.
+func TestParseHysteria2_RefusesBadMultiPort(t *testing.T) {
+	for _, ports := range []string{"123,", "-6000", "5000-", "0-10", "10-0", "5000-70000", "123,abc", "1-2-3", "+1-5"} {
+		t.Run(ports, func(t *testing.T) {
+			if res, err := ParseLink("hy2://letmein@example.com:" + ports + "/?sni=example.com#n"); err == nil {
+				t.Fatalf("parsed as %v, want an error", res.Outbound)
 			}
 		})
 	}
@@ -430,7 +589,7 @@ func TestParseShadowsocks(t *testing.T) {
 			if res.Outbound["protocol"] != "shadowsocks" {
 				t.Fatalf("protocol = %v, want shadowsocks", res.Outbound["protocol"])
 			}
-			srv := res.Outbound["settings"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+			srv := res.Outbound["settings"].(map[string]any)
 			if srv["address"] != c.host {
 				t.Errorf("address = %v, want %v", srv["address"], c.host)
 			}
@@ -454,7 +613,7 @@ func TestParseShadowsocksTLSQueryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse ss tls: %v", err)
 	}
-	srv := res.Outbound["settings"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	srv := res.Outbound["settings"].(map[string]any)
 	if srv["address"] != "example.com" || srv["port"] != 443 {
 		t.Fatalf("server = %v", srv)
 	}
@@ -489,16 +648,124 @@ func TestParseShadowsocksTLSQueryRoundTrip(t *testing.T) {
 
 func TestParseShadowsocksBadPort(t *testing.T) {
 	user := base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:secretpass"))
-	cases := map[string]string{
-		"modern": "ss://" + user + "@1.2.3.4:notaport#node",
-		"legacy": "ss://" + base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:secretpass@1.2.3.4:notaport")) + "#node",
+	for port, want := range map[string]string{
+		"notaport": `bad ss host:port: invalid port ":notaport" after host`,
+		"-1":       `bad ss host:port: invalid port ":-1" after host`,
+		"0":        `bad ss port "0"`,
+		"65536":    `bad ss port "65536"`,
+	} {
+		cases := map[string]string{
+			"modern": "ss://" + user + "@1.2.3.4:" + port + "#node",
+			"legacy": "ss://" + base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:secretpass@1.2.3.4:"+port)) + "#node",
+		}
+		for name, link := range cases {
+			t.Run(name+" "+port, func(t *testing.T) {
+				if _, err := ParseLink(link); err == nil || err.Error() != want {
+					t.Errorf("port %q: error = %v, want %q", port, err, want)
+				}
+			})
+		}
 	}
-	for name, link := range cases {
+}
+
+var ssLinkForms = map[string]func(userInfo, hostPort string) string{
+	"modern": func(userInfo, hostPort string) string {
+		return "ss://" + base64.RawURLEncoding.EncodeToString([]byte(userInfo)) + "@" + hostPort + "#node"
+	},
+	// Plain-text userinfo, the only modern form that can carry a raw "@".
+	"modern plain": func(userInfo, hostPort string) string {
+		return "ss://" + userInfo + "@" + hostPort + "#node"
+	},
+	"legacy": func(userInfo, hostPort string) string {
+		return "ss://" + base64.StdEncoding.EncodeToString([]byte(userInfo+"@"+hostPort)) + "#node"
+	},
+}
+
+// Neither shadowsocks form parses as a URL as a whole, but its host:port follows the
+// rules the other schemes get from url.Parse.
+func TestParseShadowsocksHostLikeOtherSchemes(t *testing.T) {
+	for name, build := range ssLinkForms {
 		t.Run(name, func(t *testing.T) {
-			if _, err := ParseLink(link); err == nil {
-				t.Errorf("expected parse error for non-numeric port, got nil")
+			for hostPort, want := range map[string]string{
+				"exa%zzmple.com:8388": `bad ss host:port: invalid URL escape "%zz"`,
+				"exa mple.com:8388":   `bad ss host:port: invalid character " " in host name`,
+				":8388":               "bad ss host:port",
+				"example.com":         "bad ss host:port",
+			} {
+				if _, err := ParseLink(build("aes-256-gcm:pw", hostPort)); err == nil || err.Error() != want {
+					t.Errorf("%q: error = %v, want %q", hostPort, err, want)
+				}
 			}
 		})
+	}
+}
+
+// The address is the host url.Parse reads, but the identity keeps the host as written:
+// subscription tags stored under the identities of earlier releases must still match.
+func TestParseShadowsocksEndpoints(t *testing.T) {
+	cases := []struct{ hostPort, address, identity string }{
+		{"1.2.3.4:8388", "1.2.3.4", "ss:aes-256-gcm:p@ss@1.2.3.4:8388"},
+		{"example.com:8388", "example.com", "ss:aes-256-gcm:p@ss@example.com:8388"},
+		{"[2001:db8::1]:8388", "2001:db8::1", "ss:aes-256-gcm:p@ss@[2001:db8::1]:8388"},
+		{
+			"%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80.%D1%80%D1%84:8388", "пример.рф",
+			"ss:aes-256-gcm:p@ss@%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80.%D1%80%D1%84:8388",
+		},
+	}
+	for name, build := range ssLinkForms {
+		for _, c := range cases {
+			t.Run(name+" "+c.address, func(t *testing.T) {
+				res, err := ParseLink(build("aes-256-gcm:p@ss", c.hostPort))
+				if err != nil {
+					t.Fatal(err)
+				}
+				server := res.Outbound["settings"].(map[string]any)
+				if server["address"] != c.address || server["port"] != 8388 || server["password"] != "p@ss" {
+					t.Errorf("server = %v, want %s:8388 with password p@ss", server, c.address)
+				}
+				if res.Identity != c.identity {
+					t.Errorf("identity = %q, want %q", res.Identity, c.identity)
+				}
+			})
+		}
+	}
+}
+
+// Anything after the port used to fail the port parse; url.Parse would read it as a
+// path, query or fragment and drop it.
+func TestParseShadowsocksRefusesEndpointSuffix(t *testing.T) {
+	modern := func(rest string) string {
+		return "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:pw")) + "@" + rest
+	}
+	legacy := func(hostPort string) string {
+		return "ss://" + base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:pw@"+hostPort)) + "#node"
+	}
+	cases := []struct{ name, link, want string }{
+		{"modern path", modern("1.2.3.4:8388/path#node"), `bad ss host:port "1.2.3.4:8388/path"`},
+		{"modern IPv6 path", modern("[2001:db8::1]:8388/a/?type=tcp#node"), `bad ss host:port "[2001:db8::1]:8388/a"`},
+		{"legacy slash", legacy("1.2.3.4:8388/"), `bad ss host:port "1.2.3.4:8388/"`},
+		{"legacy path", legacy("example.com:8388/path"), `bad ss host:port "example.com:8388/path"`},
+		{"legacy query", legacy("1.2.3.4:8388?type=ws"), `bad ss host:port "1.2.3.4:8388?type=ws"`},
+		{"legacy empty query", legacy("1.2.3.4:8388?"), `bad ss host:port "1.2.3.4:8388?"`},
+		{"legacy fragment", legacy("[2001:db8::1]:8388#x"), `bad ss host:port "[2001:db8::1]:8388#x"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := ParseLink(c.link); err == nil || err.Error() != c.want {
+				t.Errorf("error = %v, want %q", err, c.want)
+			}
+		})
+	}
+
+	// SIP002 puts a "/" between the port and the query.
+	res, err := ParseLink(modern("1.2.3.4:8388/?type=ws&path=%2Fws#node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := res.Outbound["settings"].(map[string]any)
+	network := res.Outbound["streamSettings"].(map[string]any)["network"]
+	if server["address"] != "1.2.3.4" || server["port"] != 8388 || network != "ws" {
+		t.Errorf("server = %v over %v, want 1.2.3.4:8388 over ws", server, network)
 	}
 }
 
@@ -532,6 +799,10 @@ func TestSlugAndSuggest(t *testing.T) {
 	}
 	if got := SuggestTag("ru-", "Сервер 2", 0); got != "ru-сервер-2" {
 		t.Errorf("unicode suggest tag got %q", got)
+	}
+	// The tag names Xray counters and an outbound_traffics row; a provider picks the remark.
+	if got := SlugRemark(strings.Repeat("Ab ", 1<<20)); got != strings.Repeat("ab-", 21)+"a" {
+		t.Errorf("megabyte remark slug = %.80q (%d bytes), want the first 64 runes", got, len(got))
 	}
 }
 
@@ -575,5 +846,117 @@ func TestParseShadowsocksObfsLocalPlugin(t *testing.T) {
 				t.Errorf("host = %q, want %q", got, tc.wantHost)
 			}
 		})
+	}
+}
+
+// A panel older than the 26.9.9 core shares its hop range as quicParams.udpHop inside fm=,
+// which the core ignores; imported verbatim, the outbound would never hop.
+func TestParseLink_UpgradesLegacyUDPHopFinalMask(t *testing.T) {
+	fm := url.QueryEscape(`{"quicParams":{"udpHop":{"ports":"20000-30000","interval":"5-10"}}}`)
+	res, err := ParseLink("hysteria2://auth@hy.example.com:443?sni=hy.example.com&fm=" + fm + "#hy")
+	if err != nil {
+		t.Fatalf("parse hysteria2 with fm: %v", err)
+	}
+	stream, _ := res.Outbound["streamSettings"].(map[string]any)
+	got, err := json.Marshal(stream["finalmask"])
+	if err != nil {
+		t.Fatalf("marshal finalmask: %v", err)
+	}
+	want := `{"udp":[{"settings":{"interval":"5-10","mode":"intervalRemote","remotePorts":"20000-30000"},"type":"udphop"}]}`
+	if string(got) != want {
+		t.Fatalf("imported finalmask\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// A link from a panel that listed udphop before another UDP mask would leave an outbound
+// whose every dial the core refuses ("incorrect index"); the import puts the hop last.
+func TestParseLink_PutsUDPHopMaskLast(t *testing.T) {
+	fm := url.QueryEscape(`{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":"20000-30000"}},{"type":"salamander","settings":{"password":"s3cr3t"}}]}`)
+	res, err := ParseLink("hysteria2://auth@hy.example.com:443?sni=hy.example.com&fm=" + fm + "#hy")
+	if err != nil {
+		t.Fatalf("parse hysteria2 with fm: %v", err)
+	}
+	stream, _ := res.Outbound["streamSettings"].(map[string]any)
+	got, _ := json.Marshal(stream["finalmask"])
+	want := `{"udp":[{"settings":{"password":"s3cr3t"},"type":"salamander"},{"settings":{"mode":"intervalRemote","remotePorts":"20000-30000"},"type":"udphop"}]}`
+	if string(got) != want {
+		t.Fatalf("imported finalmask\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// A share link describes a remote server; keys that redirect the dial or name files on
+// the importing host must not survive, however the core's case-folding decoder spells them.
+func TestParseLinkDropsHostLocalKeys(t *testing.T) {
+	extra := url.QueryEscape(`{"downloadSettings":{"address":"8.8.8.8","port":443,"network":"xhttp",` +
+		`"sockopt":{"dialerProxy":"api","tcpFastOpen":true},` +
+		`"tlsSettings":{"serverName":"cdn.example.com","CERTIFICATES":[{"certificateFile":"/dev/zero","keyFile":"/etc/shadow"}],"maſterKeyLog":"/root/keys"}}}`)
+	fm := url.QueryEscape(`{"tcp":[{"type":"header-custom","settings":{"DialerProxy":"api"}}]}`)
+	res, err := ParseLink("vless://uuid@8.8.8.8:443?type=xhttp&security=tls&sni=cdn.example.com&extra=" + extra + "&fm=" + fm + "#node")
+	if err != nil {
+		t.Fatalf("parse vless: %v", err)
+	}
+	raw, err := json.Marshal(res.Outbound)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var hostLocal []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, child := range v {
+				for _, banned := range []string{"dialerProxy", "certificateFile", "keyFile", "masterKeyLog"} {
+					if strings.EqualFold(k, banned) {
+						hostLocal = append(hostLocal, k)
+					}
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	var decoded any
+	_ = json.Unmarshal(raw, &decoded)
+	walk(decoded)
+	if len(hostLocal) > 0 {
+		t.Fatalf("outbound keeps host-local keys %v: %s", hostLocal, raw)
+	}
+	if !strings.Contains(string(raw), `"tcpFastOpen":true`) || !strings.Contains(string(raw), `"serverName":"cdn.example.com"`) {
+		t.Fatalf("remote-server settings were dropped too: %s", raw)
+	}
+}
+
+// Pretty-printing costs the square of the nesting depth, and extra=, fm= and the vmess
+// JSON copy provider JSON into the outbound; a link may not nest past real shapes.
+// Callers report the parse error in replies and the panel log, so it must not quote the link.
+func TestParseLinkErrorLeavesTheLinkOut(t *testing.T) {
+	for _, link := range []string{
+		"vless://secret-uuid@exa%zzmple.com:443?type=tcp",
+		"trojan://secret-pass@exa%zzmple.com:443",
+		"hysteria2://secret-pass@exa%zzmple.com:443",
+		"wireguard://secret-key@exa%zzmple.com:51820",
+	} {
+		_, err := ParseLink(link)
+		if err == nil {
+			t.Fatalf("%s parsed", link)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("error quotes the link: %v", err)
+		}
+	}
+}
+
+func TestParseLinkRejectsDeeplyNestedJSON(t *testing.T) {
+	deep := strings.Repeat(`{"a":`, 40) + `1` + strings.Repeat(`}`, 40)
+	if _, err := ParseLink("vless://uuid@8.8.8.8:443?type=xhttp&security=tls&extra=" + url.QueryEscape(`{"xmux":`+deep+`}`) + "#n"); err == nil {
+		t.Fatal("a link nesting JSON 40 levels deep was accepted")
+	}
+	real := url.QueryEscape(`{"downloadSettings":{"address":"8.8.8.8","port":443,"network":"xhttp","xhttpSettings":{"headers":{"a":"b"}},` +
+		`"finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"rand","packet":"10-20"}]}}]}}}`)
+	if _, err := ParseLink("vless://uuid@8.8.8.8:443?type=xhttp&security=tls&extra=" + real + "#n"); err != nil {
+		t.Fatalf("a real download stream with a finalmask was refused: %v", err)
 	}
 }

@@ -12,7 +12,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/apernet/quic-go"
+	"github.com/GFW-knocker/quic-go"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/logger"
 )

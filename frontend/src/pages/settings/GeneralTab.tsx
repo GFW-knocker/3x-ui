@@ -9,8 +9,16 @@ import {
   SafetyCertificateOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
+import { selectTagRender } from '@/components/form';
 import type { AllSetting } from '@/models/setting';
+import {
+  externalOutboundsOf,
+  isPinnableOutbound,
+  resolveOutboundAvailability,
+} from '@/lib/xray/outbound-availability';
+import type { XrayConfigPayload, XraySettingsValue } from '@/schemas/xray';
 import { isOutboundProtocol } from '@/schemas/primitives';
+import type { InboundListOrder } from '@/schemas/setting';
 import { HttpUtil, LanguageManager } from '@/utils';
 import { onNumber } from '@/utils/onNumber';
 import { DefaultSettingTag, SettingListItem } from '@/components/ui';
@@ -18,6 +26,7 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { catTabLabel } from './catTabLabel';
 import { sanitizePath } from './uriPath';
 import SecretInput from './SecretInput';
+import NetworkTrafficSettings from './NetworkTrafficSettings';
 
 interface ApiMsg<T = unknown> {
   success?: boolean;
@@ -82,6 +91,10 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
       try {
         const payload = JSON.parse(msg.obj) as Record<string, unknown>;
         const template = (payload.xraySetting || {}) as Record<string, unknown>;
+        const lost = resolveOutboundAvailability(
+          template as XraySettingsValue,
+          externalOutboundsOf(payload as Partial<XrayConfigPayload>),
+        );
         const tags = new Set<string>();
         const outbounds = Array.isArray(template.outbounds) ? template.outbounds : [];
         for (const o of outbounds) {
@@ -89,13 +102,13 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
           const rec = o as Record<string, unknown>;
           if (isOutboundProtocol(rec, 'blackhole')) continue; // never a useful egress
           const tag = rec.tag;
-          if (typeof tag === 'string' && tag) tags.add(tag);
+          if (typeof tag === 'string' && tag && isPinnableOutbound(tag, lost)) tags.add(tag);
         }
         const subTags = Array.isArray(payload.subscriptionOutboundTags)
           ? payload.subscriptionOutboundTags
           : [];
         for (const tag of subTags) {
-          if (typeof tag === 'string' && tag) tags.add(tag);
+          if (typeof tag === 'string' && tag && isPinnableOutbound(tag, lost)) tags.add(tag);
         }
         const balancerTags: string[] = [];
         const routing = (template.routing || {}) as Record<string, unknown>;
@@ -103,7 +116,8 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
         for (const b of balancers) {
           if (!b || typeof b !== 'object') continue;
           const tag = (b as Record<string, unknown>).tag;
-          if (typeof tag === 'string' && tag && !tags.has(tag)) balancerTags.push(tag);
+          if (typeof tag !== 'string' || !tag || tags.has(tag)) continue;
+          if (!lost.balancers.has(tag)) balancerTags.push(tag);
         }
         setOutboundTagList([...tags]);
         setBalancerTagList(balancerTags);
@@ -180,7 +194,11 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
       items={[
         {
           key: '1',
-          label: catTabLabel(<SettingOutlined />, t('pages.settings.panelSettings'), isMobile),
+          label: catTabLabel(
+            <SettingOutlined aria-hidden />,
+            t('pages.settings.panelSettings'),
+            isMobile,
+          ),
           children: (
             <>
               <SettingListItem
@@ -250,6 +268,65 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
 
               <SettingListItem
                 paddings="small"
+                title={t('pages.settings.publicIpRefresh')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="publicIpRefreshMinutes"
+                    value={allSetting.publicIpRefreshMinutes}
+                  />
+                }
+                description={t('pages.settings.publicIpRefreshDesc')}
+              >
+                <InputNumber
+                  value={allSetting.publicIpRefreshMinutes}
+                  min={0}
+                  max={10080}
+                  style={{ width: '100%' }}
+                  onChange={onNumber((v) => updateSetting({ publicIpRefreshMinutes: v }))}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.publicIpv6Detect')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="publicIpv6Detect"
+                    value={allSetting.publicIpv6Detect}
+                  />
+                }
+                description={t('pages.settings.publicIpv6DetectDesc')}
+              >
+                <Switch
+                  checked={allSetting.publicIpv6Detect}
+                  onChange={(v) => updateSetting({ publicIpv6Detect: v })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.publicIpv4Override')}
+                description={t('pages.settings.publicIpOverrideDesc')}
+              >
+                <Input
+                  value={allSetting.publicIpv4Override}
+                  onChange={(e) => updateSetting({ publicIpv4Override: e.target.value.trim() })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.publicIpv6Override')}
+                description={t('pages.settings.publicIpOverrideDesc')}
+              >
+                <Input
+                  value={allSetting.publicIpv6Override}
+                  onChange={(e) => updateSetting({ publicIpv6Override: e.target.value.trim() })}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
                 title={t('pages.settings.trustedProxyCidrs')}
                 description={t('pages.settings.trustedProxyCidrsDesc')}
               >
@@ -309,6 +386,8 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                 />
               </SettingListItem>
 
+              <NetworkTrafficSettings allSetting={allSetting} updateSetting={updateSetting} />
+
               <SettingListItem
                 paddings="small"
                 title={t('pages.settings.pageSize')}
@@ -333,6 +412,60 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                 <Switch
                   checked={allSetting.restartXrayOnClientDisable}
                   onChange={(v) => updateSetting({ restartXrayOnClientDisable: v })}
+                />
+              </SettingListItem>
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.restartXrayOnClientDepleted')}
+              >
+                <Switch
+                  aria-label={t('pages.settings.restartXrayOnClientDepleted')}
+                  checked={allSetting.restartXrayOnClientDepleted}
+                  onChange={(v) => updateSetting({ restartXrayOnClientDepleted: v })}
+                />
+              </SettingListItem>
+              <SettingListItem paddings="small" title={t('pages.settings.nodeTrafficFetchTimeout')}>
+                <InputNumber
+                  min={1}
+                  max={30}
+                  precision={0}
+                  style={{ width: '100%' }}
+                  aria-label={t('pages.settings.nodeTrafficFetchTimeout')}
+                  value={allSetting.nodeTrafficFetchTimeout}
+                  onChange={onNumber((v) => updateSetting({ nodeTrafficFetchTimeout: v }))}
+                />
+              </SettingListItem>
+
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.inboundListOrder')}
+                badge={
+                  <DefaultSettingTag
+                    settingKey="inboundListOrder"
+                    value={allSetting.inboundListOrder}
+                  />
+                }
+                description={t('pages.settings.inboundListOrderDesc')}
+              >
+                <Select
+                  style={{ width: '100%' }}
+                  value={allSetting.inboundListOrder || 'id'}
+                  onChange={(v) =>
+                    updateSetting({ inboundListOrder: (v as InboundListOrder) || 'id' })
+                  }
+                  options={[
+                    { value: 'id', label: t('pages.settings.inboundListOrderOptionId') },
+                    { value: 'remark', label: t('pages.settings.inboundListOrderOptionRemark') },
+                    { value: 'port', label: t('pages.settings.inboundListOrderOptionPort') },
+                    {
+                      value: 'protocol',
+                      label: t('pages.settings.inboundListOrderOptionProtocol'),
+                    },
+                    {
+                      value: 'subSortIndex',
+                      label: t('pages.settings.inboundListOrderOptionSubSortIndex'),
+                    },
+                  ]}
                 />
               </SettingListItem>
 
@@ -360,7 +493,11 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
         },
         {
           key: '2',
-          label: catTabLabel(<BellOutlined />, t('pages.settings.notifications'), isMobile),
+          label: catTabLabel(
+            <BellOutlined aria-hidden />,
+            t('pages.settings.notifications'),
+            isMobile,
+          ),
           children: (
             <>
               <SettingListItem
@@ -397,7 +534,11 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
         },
         {
           key: '3',
-          label: catTabLabel(<SafetyCertificateOutlined />, t('pages.settings.certs'), isMobile),
+          label: catTabLabel(
+            <SafetyCertificateOutlined aria-hidden />,
+            t('pages.settings.certs'),
+            isMobile,
+          ),
           children: (
             <>
               <SettingListItem
@@ -425,7 +566,11 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
         },
         {
           key: '4',
-          label: catTabLabel(<GlobalOutlined />, t('pages.settings.externalTraffic'), isMobile),
+          label: catTabLabel(
+            <GlobalOutlined aria-hidden />,
+            t('pages.settings.externalTraffic'),
+            isMobile,
+          ),
           children: (
             <>
               <SettingListItem
@@ -449,12 +594,29 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                   onChange={(e) => updateSetting({ externalTrafficInformURI: e.target.value })}
                 />
               </SettingListItem>
+              <SettingListItem
+                paddings="small"
+                title={t('pages.settings.externalTrafficInformInterval')}
+              >
+                <InputNumber
+                  min={5}
+                  max={3600}
+                  precision={0}
+                  aria-label={t('pages.settings.externalTrafficInformInterval')}
+                  value={allSetting.externalTrafficInformInterval}
+                  onChange={onNumber((v) => updateSetting({ externalTrafficInformInterval: v }))}
+                />
+              </SettingListItem>
             </>
           ),
         },
         {
           key: '5',
-          label: catTabLabel(<ClockCircleOutlined />, t('pages.settings.dateAndTime'), isMobile),
+          label: catTabLabel(
+            <ClockCircleOutlined aria-hidden />,
+            t('pages.settings.dateAndTime'),
+            isMobile,
+          ),
           children: (
             <>
               <SettingListItem
@@ -487,7 +649,7 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
         },
         {
           key: '6',
-          label: catTabLabel(<ApartmentOutlined />, 'LDAP', isMobile),
+          label: catTabLabel(<ApartmentOutlined aria-hidden />, 'LDAP', isMobile),
           children: (
             <>
               <SettingListItem paddings="small" title={t('pages.settings.ldap.enable')}>
@@ -628,6 +790,7 @@ export default function GeneralTab({ allSetting, updateSetting }: GeneralTabProp
                 <>
                   <Select
                     mode="multiple"
+                    tagRender={selectTagRender}
                     value={ldapInboundTagList}
                     onChange={setLdapInboundTagList}
                     style={{ width: '100%' }}

@@ -21,6 +21,7 @@ import {
   inboundTagsDisplayTitle,
   isApiRule,
 } from './helpers';
+import LostTargetTag from './LostTargetTag';
 import type { RuleRow } from './types';
 
 interface RoutingColumnsParams {
@@ -84,7 +85,7 @@ export function useRoutingColumns({
               <Button
                 shape="circle"
                 size="small"
-                icon={<EditOutlined />}
+                icon={<EditOutlined aria-hidden />}
                 aria-label={t('edit')}
                 onClick={() => openEdit(index)}
               />
@@ -99,7 +100,7 @@ export function useRoutingColumns({
                           key: 'edit',
                           label: (
                             <>
-                              <EditOutlined /> {t('edit')}
+                              <EditOutlined aria-hidden /> {t('edit')}
                             </>
                           ),
                           onClick: () => openEdit(index),
@@ -110,7 +111,7 @@ export function useRoutingColumns({
                     key: 'up',
                     label: (
                       <>
-                        <ArrowUpOutlined /> {t('pages.inbounds.form.moveUp')}
+                        <ArrowUpOutlined aria-hidden /> {t('pages.inbounds.form.moveUp')}
                       </>
                     ),
                     disabled: index === 0,
@@ -120,7 +121,7 @@ export function useRoutingColumns({
                     key: 'down',
                     label: (
                       <>
-                        <ArrowDownOutlined /> {t('pages.inbounds.form.moveDown')}
+                        <ArrowDownOutlined aria-hidden /> {t('pages.inbounds.form.moveDown')}
                       </>
                     ),
                     disabled: index === rowsLength - 1,
@@ -131,7 +132,7 @@ export function useRoutingColumns({
                     danger: true,
                     label: (
                       <>
-                        <DeleteOutlined /> {t('delete')}
+                        <DeleteOutlined aria-hidden /> {t('delete')}
                       </>
                     ),
                     onClick: () => confirmDelete(index),
@@ -139,7 +140,12 @@ export function useRoutingColumns({
                 ],
               }}
             >
-              <Button shape="circle" size="small" icon={<MoreOutlined />} aria-label={t('more')} />
+              <Button
+                shape="circle"
+                size="small"
+                icon={<MoreOutlined aria-hidden />}
+                aria-label={t('more')}
+              />
             </Dropdown>
           </div>
         ),
@@ -152,6 +158,7 @@ export function useRoutingColumns({
         render: (_v, _r, index) => (
           <Switch
             size="small"
+            aria-label={t('enable')}
             checked={_r.enabled !== false}
             onChange={(checked) => toggleRule(index, checked)}
             disabled={isApiRule(_r)}
@@ -187,7 +194,14 @@ export function useRoutingColumns({
                 title={`VLESS route: ${record.vlessRoute}`}
               />
             )}
-            {!record.sourceIP && !record.sourcePort && !record.vlessRoute && (
+            {record.process && (
+              <CriterionRow
+                label="Process"
+                value={record.process}
+                title={`Process: ${record.process}`}
+              />
+            )}
+            {!record.sourceIP && !record.sourcePort && !record.vlessRoute && !record.process && (
               <span className="criterion-empty">—</span>
             )}
           </div>
@@ -198,14 +212,32 @@ export function useRoutingColumns({
         align: 'left',
         width: 150,
         key: 'comment',
-        render: (_v, record) =>
-          record.comment ? (
-            <Tooltip title={record.comment}>
-              <span className="rule-comment-cell">{record.comment}</span>
-            </Tooltip>
-          ) : (
-            <span className="criterion-empty">—</span>
-          ),
+        render: (_v, record) => (
+          <div className="criterion-flow">
+            {record.comment && (
+              <Tooltip title={record.comment}>
+                <span className="rule-comment-cell">{record.comment}</span>
+              </Tooltip>
+            )}
+            {record.ruleTag && (
+              <CriterionRow
+                label="Tag"
+                value={record.ruleTag}
+                title={`Rule tag: ${record.ruleTag}`}
+              />
+            )}
+            {record.webhook && (
+              <CriterionRow
+                label="Webhook"
+                value={record.webhook}
+                title={`Webhook: ${record.webhook}`}
+              />
+            )}
+            {!record.comment && !record.ruleTag && !record.webhook && (
+              <span className="criterion-empty">—</span>
+            )}
+          </div>
+        ),
       },
       {
         title: t('pages.inbounds.network'),
@@ -286,9 +318,28 @@ export function useRoutingColumns({
               {record.user && (
                 <CriterionRow label="User" value={record.user} title={`User: ${record.user}`} />
               )}
-              {inboundParts.length === 0 && !record.user && (
-                <span className="criterion-empty">—</span>
+              {record.localIP && (
+                <CriterionRow
+                  label="Local IP"
+                  value={record.localIP}
+                  title={`Local IP: ${record.localIP}`}
+                />
               )}
+              {record.localPort && (
+                <CriterionRow
+                  label="Local Port"
+                  value={record.localPort}
+                  title={`Local port: ${record.localPort}`}
+                />
+              )}
+              {record.localOS && (
+                <CriterionRow label="OS" value={record.localOS} title={`OS: ${record.localOS}`} />
+              )}
+              {inboundParts.length === 0 &&
+                !record.user &&
+                !record.localIP &&
+                !record.localPort &&
+                !record.localOS && <span className="criterion-empty">—</span>}
             </div>
           );
         },
@@ -303,6 +354,7 @@ export function useRoutingColumns({
             <div className="target-row">
               <ExportOutlined className="target-icon" aria-hidden="true" />
               <Tag color="green">{record.outboundTag}</Tag>
+              <LostTargetTag target={record.lostTarget} />
             </div>
           ) : (
             <span className="criterion-empty">—</span>
@@ -319,6 +371,7 @@ export function useRoutingColumns({
             <div className="target-row">
               <ClusterOutlined className="target-icon" aria-hidden="true" />
               <Tag color="purple">{record.balancerTag}</Tag>
+              {!record.outboundTag && <LostTargetTag target={record.lostTarget} />}
             </div>
           ) : (
             <span className="criterion-empty">—</span>

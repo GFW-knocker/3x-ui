@@ -146,10 +146,17 @@ func caseVariants(s string) []string {
 // clientSearchCond builds the search predicate for the given needle variants
 // (lowered first) and returns its arguments.
 func clientSearchCond(variants []string) (string, []any) {
+	parts, args := clientTextSearch(variants, clientSearchCols)
+	parts = append(parts, "(COALESCE(c.tg_id, 0) <> 0 AND CAST(c.tg_id AS TEXT) LIKE ? ESCAPE '\\')")
+	args = append(args, "%"+EscapeLikeLiteral(variants[0])+"%")
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+func clientTextSearch(variants, columns []string) ([]string, []any) {
 	var parts []string
 	var args []any
-	like := func(v string) string { return "%" + escapeLikeLiteral(v) + "%" }
-	for _, col := range clientSearchCols {
+	like := func(v string) string { return "%" + EscapeLikeLiteral(v) + "%" }
+	for _, col := range columns {
 		parts = append(parts, "LOWER("+col+") LIKE ? ESCAPE '\\'")
 		args = append(args, like(variants[0]))
 		for _, v := range variants {
@@ -157,9 +164,7 @@ func clientSearchCond(variants []string) (string, []any) {
 			args = append(args, like(v))
 		}
 	}
-	parts = append(parts, "(COALESCE(c.tg_id, 0) <> 0 AND CAST(c.tg_id AS TEXT) LIKE ? ESCAPE '\\')")
-	args = append(args, like(variants[0]))
-	return "(" + strings.Join(parts, " OR ") + ")", args
+	return parts, args
 }
 
 // clientQuery builds the statements behind the clients page: a clients row
@@ -191,12 +196,8 @@ func newClientQuery(db *gorm.DB, nowMs, expireDiffMs, trafficDiffBytes int64) cl
 		joins:            []clientQueryJoin{{sql: "LEFT JOIN client_traffics ct ON ct.email = c.email"}},
 		usedExpr:         "(COALESCE(ct.up, 0) + COALESCE(ct.down, 0))",
 	}
-	freshSince := globalTrafficFreshSince()
-	var probe int64
-	err := db.Model(&model.ClientGlobalTraffic{}).
-		Where("updated_at >= ?", freshSince).
-		Limit(1).Count(&probe).Error
-	if err != nil || probe == 0 {
+	freshSince := globalTrafficFreshSince(db.NowFunc())
+	if !hasFreshGlobalTraffic(db, freshSince) {
 		return q
 	}
 	// A master still pushes cross-panel usage here, so the predicates have to
@@ -666,9 +667,8 @@ func toClientSlim(c ClientWithAttachments) ClientSlim {
 	}
 }
 
-// escapeLikeLiteral neutralises LIKE wildcards so searching for "a_b" keeps
-// matching literally, the way strings.Contains did.
-func escapeLikeLiteral(s string) string {
+// EscapeLikeLiteral preserves literal matches for LIKE patterns using a backslash escape.
+func EscapeLikeLiteral(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 

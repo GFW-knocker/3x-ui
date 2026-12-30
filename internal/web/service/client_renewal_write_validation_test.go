@@ -1,6 +1,8 @@
 package service
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ func TestClientRenewalWriteValidation(t *testing.T) {
 			{"weekly and interval", 7, 0, 3, "client weekly renewal cannot be combined with reset or resetDay"},
 			{"weekly and monthly", 0, 1, 3, "client weekly renewal cannot be combined with reset or resetDay"},
 			{"invalid weekday", 0, 0, 8, "client resetWeekday must be between 0 and 7, got: 8"},
+			{"oversized interval", maxClientResetDays + 1, 0, 0, "client reset must not exceed 36500 days"},
 		} {
 			t.Run(operation+"/"+schedule.name, func(t *testing.T) {
 				setupConflictDB(t)
@@ -38,12 +41,12 @@ func TestClientRenewalWriteValidation(t *testing.T) {
 				beforeSettings := inbound.Settings
 				client.Reset, client.ResetDay, client.ResetWeekday = schedule.reset, schedule.day, schedule.weekday
 				update := *inbound
-				update.Settings = clientsSettings(t, []model.Client{client})
+				update.Settings = vlessClientsSettings(t, []model.Client{client})
 				switch operation {
 				case "add inbound", "import stat":
 					update.Id, update.Port, update.Tag = 0, 41760, "renewal-boundary-new"
 					if operation == "import stat" {
-						update.Settings = beforeSettings
+						update.Settings = strings.Replace(beforeSettings, "{", `{"decryption": "none",`, 1)
 						update.ClientStats = []xray.ClientTraffic{{Email: "invalid-import-stat", Reset: schedule.reset, ResetDay: schedule.day, ResetWeekday: schedule.weekday}}
 					}
 					_, _, err = inboundSvc.AddInbound(&update)
@@ -76,7 +79,8 @@ func TestClientRenewalWriteValidation(t *testing.T) {
 					t.Fatal("rejected write changed inbound settings")
 				}
 				record, err = svc.GetRecordByEmail(nil, beforeRecord.Email)
-				if err != nil || *record != beforeRecord || readTraffic(t, database.GetDB(), beforeRecord.Email) != beforeTraffic {
+				// ClientRecord holds slices, so it is not comparable with !=.
+				if err != nil || !reflect.DeepEqual(*record, beforeRecord) || readTraffic(t, database.GetDB(), beforeRecord.Email) != beforeTraffic {
 					t.Fatalf("rejected write changed client/traffic: record=%+v error=%v", record, err)
 				}
 				for _, table := range []string{"inbounds", "clients", "client_traffics"} {
@@ -107,7 +111,7 @@ func TestInboundRenewalModesRemainEditable(t *testing.T) {
 			if weekly {
 				client.Reset, client.ResetDay, client.ResetWeekday = 0, 0, 3
 			}
-			inbound := &model.Inbound{Tag: "renewal-editable", NodeID: &nodeID, Port: 41761, Protocol: model.VLESS, Enable: true, Settings: clientsSettings(t, []model.Client{client})}
+			inbound := &model.Inbound{Tag: "renewal-editable", NodeID: &nodeID, Port: 41761, Protocol: model.VLESS, Enable: true, Settings: vlessClientsSettings(t, []model.Client{client})}
 			if _, _, err := inboundSvc.AddInbound(inbound); err != nil {
 				t.Fatal(err)
 			}

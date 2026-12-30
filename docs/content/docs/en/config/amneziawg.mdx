@@ -30,6 +30,7 @@ fingerprint gets through.
 | **Subnet**                | The tunnel's IPv4 subnet (e.g. `10.8.1.0/24`); each client gets an address from it. |
 | **MTU**                   | Interface MTU. Leave at the default unless you have a reason to change it. |
 | **DNS (primary/secondary)** | Seeded into downloadable client configs; the server's own interface doesn't need one. |
+| **Client AllowedIPs**     | Comma-separated IPs/CIDRs written to `[Peer] AllowedIPs` in downloaded configs, QR codes and `vpn://` links, for split tunnelling. Blank keeps `0.0.0.0/0, ::/0`. Server-side peers are not affected. Another 3x-ui panel importing such a link as an outbound only passes these ranges; traffic its routing sends there for other destinations is dropped. |
 | **External interface**    | The host NIC a peer's IPv6 address gets aliased onto when IPv6 is enabled (see below). Leave blank to auto-detect. |
 
 ### Obfuscation (AmneziaWG 3.1)
@@ -62,11 +63,28 @@ value defeats the point, since DPI can fingerprint it over time.
 </Callout>
 
 <Callout type="warn">
-  The 3.1 parameters need a **3.1-capable client**. Clients must run a
-  3.1-capable Amnezia app; blanking the 3.1 fields renders a config older
-  clients still understand. There is no host-side version requirement —
-  the panel ships its own pinned `amneziawg-go`, not whatever happens to be
-  installed on the system.
+  The 3.1 parameters need a **3.1-capable client**. For older clients, pick
+  the AmneziaWG version next to **Regenerate**: **2.0** drops
+  HeaderProtectionKey, ContentPaddingAddition, the timing fields,
+  RandomTrailers and DisableCookies, and turns `H1`-`H4` into ranges;
+  **1.0** also drops `S3`, `S4` and `I1`-`I5` and keeps single `H1`-`H4`
+  values. Picking a version generates a fresh set. The editor shows the
+  oldest version whose config lines cover the values that will be saved (a
+  cleared `S3` or `S4` is saved as its default, so it counts), and
+  **Regenerate** stays on it. The version describes which parameters are
+  set, not whether a particular app or router firmware accepts them: issue
+  #6557 reports Keenetic OS 5.0 reading 1.0 configs and 5.1 reading 2.0, but
+  the presets have not been tested on a Keenetic router, and they do not
+  address the Keenetic traffic problem reported in that issue. There is no
+  host-side version requirement — the panel ships its own pinned
+  `amneziawg-go`, not whatever happens to be installed on the system.
+</Callout>
+
+<Callout type="warn">
+  On a saved inbound, picking another version or pressing **Regenerate** asks
+  for confirmation first. The new parameters take effect when you save the
+  inbound, and every existing client then has to import its configuration
+  again: configs exported before the change stop connecting.
 </Callout>
 
 ## Set it up in the panel
@@ -83,9 +101,10 @@ subnet.
 <Step>
 ### Leave obfuscation on defaults (or regenerate)
 
-The panel fills in a randomized, kernel-valid obfuscation set automatically.
-Use **Regenerate** if you want a fresh one; there's no need to hand-edit these
-unless you have a specific reason to.
+The panel fills in a randomized, kernel-valid AmneziaWG 3.1 obfuscation set
+automatically. If your clients run an older AmneziaWG, pick **1.0** or **2.0**
+instead. Use **Regenerate** if you want a fresh set; there's no need to
+hand-edit these unless you have a specific reason to.
 </Step>
 
 <Step>
@@ -112,6 +131,11 @@ Set a client's forwarded ports (e.g. `80, 443, 8000-8100`) to open a real
 listener on the host that relays that traffic straight to the client's
 tunnel address — useful for a client that needs to expose a service through
 the server.
+
+The ports belong to one inbound. Attaching the client to a further AmneziaWG
+inbound does not open them there. When you change them on a client that has
+several, the change applies to all of them; any other edit leaves the ports of
+each inbound as they are.
 </Step>
 
 </Steps>
@@ -123,6 +147,14 @@ inbound's own tag, so it shows up as a normal source on the
 inbound. There is no separate toggle for this: unlike a kernel tunnel,
 there's no other way for a peer's traffic to reach the internet once it's
 decapsulated.
+
+## Keepalive ranges
+
+AmneziaWG clients accept `keepAlive` as a number or an ordered range from 0 to 65535, such as `15-25`. Omitted values keep the existing setting; explicit `0` disables keepalive. Native `.conf` files preserve ranges, while Clash/Mihomo scalar-only output uses the lower bound (`0-25` therefore disables keepalive). Plain WireGuard clients support only a scalar value. Upgrade sub-nodes before sending them range values because older nodes parse keepalive as an integer.
+
+Parser support is present in the native tools and the panel embedded engine: [the native `awg-tools` v3.1.20260812 config parser](https://github.com/amnezia-vpn/amneziawg-tools/blob/v3.1.20260812/src/config.c#L596-L599) sends `PersistentKeepalive` to its [ordered-range parser](https://github.com/amnezia-vpn/amneziawg-tools/blob/v3.1.20260812/src/type.c#L40-L59), and this panel pins [amneziawg-go v3.1.20260828](https://github.com/amnezia-vpn/amneziawg-go/tree/v3.1.20260828) in `go.mod`; its [UAPI parser](https://github.com/amnezia-vpn/amneziawg-go/blob/v3.1.20260828/device/uapi.go#L663-L674) reads the interval as a `UintRange`. This confirms parser support for these code paths, not interoperability with every third-party client. The panel enforces the documented 0-65535 limit on new values; the native parser's syntax support is not a substitute for that validation.
+
+![AmneziaWG client editor with an ordered keepalive range](/images/amneziawg-keepalive-range.png)
 
 ## What the configuration looks like
 

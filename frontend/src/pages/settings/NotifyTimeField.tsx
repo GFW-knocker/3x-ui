@@ -3,11 +3,8 @@ import { useTranslation } from 'react-i18next';
 import { Input, InputNumber, Select, Space } from 'antd';
 import { onNumber } from '@/utils/onNumber';
 
-// The notification schedule is fed straight to robfig/cron's AddJob (see
-// web.go startTask), which accepts @every <duration>, the @hourly/@daily/...
-// macros, and full crontab expressions. This builder covers the common cases
-// with dropdowns so users don't have to memorise the syntax, while "Custom"
-// preserves the raw crontab escape hatch.
+// The schedule is parsed by internal/util/cronspec: @every, the @macros, and
+// five- or six-field crontab; "Custom" keeps the raw crontab escape hatch.
 export type Unit = 's' | 'm' | 'h';
 export type Macro = '@hourly' | '@daily' | '@weekly' | '@monthly';
 export type Mode = 'every' | Macro | 'custom';
@@ -44,12 +41,8 @@ export function composeRunTime(s: RunTime): string {
   return s.mode;
 }
 
-// The panel's cron runs with seconds enabled (cron.WithSeconds() in web.go), so
-// crontab expressions are 6-field: "second minute hour day month weekday". When
-// the user drops into Custom we seed the box with the crontab equivalent of the
-// current selection rather than a bare @macro, so they get a real expression to
-// edit (and one that the 6-field parser accepts).
-export function toCrontab(s: RunTime): string {
+// Keep elapsed-time intervals as descriptors. Crontab steps reset within their field.
+function initialCustomSchedule(s: RunTime): string {
   switch (s.mode) {
     case '@hourly':
       return '0 0 * * * *';
@@ -59,14 +52,8 @@ export function toCrontab(s: RunTime): string {
       return '0 0 0 * * 0';
     case '@monthly':
       return '0 0 0 1 * *';
-    case 'every': {
-      const n = Math.max(1, s.num || 1);
-      if (s.unit === 's') return `*/${n} * * * * *`;
-      if (s.unit === 'm') return `0 */${n} * * * *`;
-      return `0 0 */${n} * * *`;
-    }
     default:
-      return s.custom;
+      return composeRunTime(s);
   }
 }
 
@@ -90,7 +77,7 @@ export function NotifyTimeField({
 
   function onModeChange(mode: Mode) {
     if (mode === 'custom' && !state.custom.trim()) {
-      update({ mode, custom: toCrontab(state) });
+      update({ mode, custom: initialCustomSchedule(state) });
     } else {
       update({ mode });
     }

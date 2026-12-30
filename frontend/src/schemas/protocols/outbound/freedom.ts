@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { BlackholeResponseTypeSchema } from './blackhole';
+
 export const OutboundDomainStrategySchema = z.enum([
   'AsIs',
   'UseIP',
@@ -45,7 +47,14 @@ export const FreedomFinalRuleSchema = z.object({
   network: z.string().optional(),
   port: z.string().optional(),
   ip: z.array(z.string()).default([]),
+  delay: z.string().optional(),
+  logLevel: z.string().optional(),
+  // xray-core 26.11.9 (#7329) deprecated blockDelay in favour of delay.
   blockDelay: z.string().optional(),
+  // What a blocked TCP client is sent before the close (xray-core 26.12.22, #7281).
+  reply: z
+    .object({ type: BlackholeResponseTypeSchema, customResponseData: z.string().optional() })
+    .optional(),
 });
 export type FreedomFinalRule = z.infer<typeof FreedomFinalRuleSchema>;
 
@@ -57,5 +66,7 @@ export const FreedomOutboundSettingsSchema = z.object({
   fragment: FreedomFragmentSchema.optional(),
   noises: z.array(FreedomNoiseSchema).optional(),
   finalRules: z.array(FreedomFinalRuleSchema).optional(),
+  // The newer name of finalRules, read in its place when both are set.
+  firewall: z.array(FreedomFinalRuleSchema).optional(),
 });
 export type FreedomOutboundSettings = z.infer<typeof FreedomOutboundSettingsSchema>;

@@ -3,12 +3,14 @@ package discord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +24,60 @@ import (
 type mockXrayRestart struct {
 	restarted bool
 	err       error
+}
+
+func TestGatewayStatusDistinguishesUnavailableTrafficFromMeasuredZero(t *testing.T) {
+	settings := setupTestDB(t)
+	_ = settings.SetDiscordLang("en-US")
+	_ = settings.SetDiscordBotToken("network-status-test")
+	_ = settings.SetDiscordChannelId("local-test-channel")
+	sent := make(chan MessagePayload, 1)
+	rest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload MessagePayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sent <- payload
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"local-message"}`))
+	}))
+	t.Cleanup(rest.Close)
+	discord := NewDiscordService(settings)
+	discord.SetBaseURL(rest.URL)
+	discord.SetHTTPClient(rest.Client())
+	provider := &mockServerProvider{}
+	gateway := NewGatewayClient(discord, settings, provider, nil, nil)
+	for _, tc := range []struct {
+		name        string
+		unavailable []string
+		want        string
+	}{
+		{"unavailable", []string{"netTraffic"}, "The selected network interface is unavailable. Choose an available interface or another monitoring mode."},
+		{"measured zero", nil, "0.00B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider.status = &service.Status{UnavailableMetrics: tc.unavailable}
+			gateway.sendStatus(context.Background())
+			select {
+			case payload := <-sent:
+				if len(payload.Embeds) != 1 {
+					t.Fatalf("status embeds=%d", len(payload.Embeds))
+				}
+				fields := make(map[string]string)
+				for _, field := range payload.Embeds[0].Fields {
+					fields[field.Name] = field.Value
+				}
+				for _, name := range []string{"Total Sent", "Total Received"} {
+					if fields[name] != tc.want {
+						t.Fatalf("%s=%q, want %q", name, fields[name], tc.want)
+					}
+				}
+			default:
+				t.Fatal("status message was not sent")
+			}
+		})
+	}
 }
 
 func (m *mockXrayRestart) RestartXray(force bool) error {
@@ -472,7 +528,7 @@ func TestGatewayDialsThroughPanelEgressProxy(t *testing.T) {
 
 	gw := NewGatewayClient(NewDiscordService(settingService), settingService, nil, nil, nil)
 	gw.SetGatewayURL("ws" + strings.TrimPrefix(wsServer.URL, "http"))
-	gw.egressProxyURL = func() string { return proxy.URL }
+	gw.egressProxyURL = func() (string, error) { return proxy.URL, nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := gw.Start(ctx); err != nil {
@@ -489,6 +545,26 @@ func TestGatewayDialsThroughPanelEgressProxy(t *testing.T) {
 	defer mu.Unlock()
 	if want := strings.TrimPrefix(wsServer.URL, "http://"); tunneledTo != want {
 		t.Fatalf("gateway tunneled to %q through the panel egress proxy, want %q", tunneledTo, want)
+	}
+}
+
+func TestGatewayDoesNotDialPastARefusedPanelEgress(t *testing.T) {
+	settingService := setupTestDB(t)
+	_ = settingService.SetDiscordBotEnable(true)
+	_ = settingService.SetDiscordBotToken("test-gw-token")
+	var dials atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { dials.Add(1) }))
+	defer server.Close()
+
+	refused := errors.New("outbound is disabled")
+	gw := NewGatewayClient(NewDiscordService(settingService), settingService, nil, nil, nil)
+	gw.SetGatewayURL("ws" + strings.TrimPrefix(server.URL, "http"))
+	gw.egressProxyURL = func() (string, error) { return "", refused }
+	if err := gw.connectAndListen(context.Background()); !errors.Is(err, refused) {
+		t.Errorf("connectAndListen = %v, want the refusal", err)
+	}
+	if got := dials.Load(); got != 0 {
+		t.Errorf("the gateway was dialed %d times", got)
 	}
 }
 

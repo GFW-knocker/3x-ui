@@ -1,5 +1,7 @@
+import { NativeSelect } from '@/components/form/NativeSelect';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Form, Input, InputNumber, Radio, Select, Space, Switch } from 'antd';
+import { Button, Form, Input, InputNumber, Radio, Select, Space, Switch, Typography } from 'antd';
 import {
   CloudDownloadOutlined,
   FileProtectOutlined,
@@ -8,16 +10,14 @@ import {
 } from '@ant-design/icons';
 import { useFieldArray, useFormContext, useWatch } from 'react-hook-form';
 
-import { CipherSuitesSelect } from '@/components/form';
+import { CipherSuitesSelect, selectTagRender } from '@/components/form';
 import { FormField } from '@/components/form/rhf';
 import {
   ALPN_OPTION,
-  DOMAIN_STRATEGY_OPTION,
   TLS_VERSION_OPTION,
   USAGE_OPTION,
   UTLS_FINGERPRINT,
 } from '@/schemas/primitives';
-import { SockoptStreamSettingsSchema } from '@/schemas/protocols/stream/sockopt';
 
 const { TextArea } = Input;
 
@@ -77,7 +77,7 @@ function CertRow({
       {total > 1 && (
         <Form.Item label=" ">
           <Button size="small" danger onClick={onRemove}>
-            <MinusOutlined /> {t('remove')}
+            <MinusOutlined aria-hidden /> {t('remove')}
           </Button>
         </Form.Item>
       )}
@@ -141,7 +141,7 @@ function CertRow({
         name={['streamSettings', 'tlsSettings', 'certificates', index, 'usage']}
         label={t('pages.inbounds.form.usageOption')}
       >
-        <Select
+        <NativeSelect
           style={{ width: '50%' }}
           options={Object.values(USAGE_OPTION).map((u) => ({ value: u, label: u }))}
         />
@@ -159,63 +159,6 @@ function CertRow({
   );
 }
 
-function EchSockoptSection() {
-  const { t } = useTranslation();
-  const { control, setValue } = useFormContext();
-  const echSockopt = useWatch({ control, name: 'streamSettings.tlsSettings.echSockopt' });
-  const on = !!echSockopt;
-  return (
-    <>
-      <Form.Item
-        label={t('pages.inbounds.form.echSockopt')}
-        tooltip={t('pages.inbounds.form.echSockoptTip')}
-      >
-        <Switch
-          checked={on}
-          onChange={(v) =>
-            setValue(
-              'streamSettings.tlsSettings.echSockopt',
-              v ? SockoptStreamSettingsSchema.parse({}) : undefined,
-            )
-          }
-        />
-      </Form.Item>
-      {on && (
-        <>
-          <FormField
-            name={['streamSettings', 'tlsSettings', 'echSockopt', 'dialerProxy']}
-            label={t('pages.inbounds.form.dialerProxy')}
-          >
-            <Input />
-          </FormField>
-          <FormField
-            name={['streamSettings', 'tlsSettings', 'echSockopt', 'domainStrategy']}
-            label={t('pages.xray.wireguard.domainStrategy')}
-          >
-            <Select
-              options={Object.values(DOMAIN_STRATEGY_OPTION).map((v) => ({ value: v, label: v }))}
-            />
-          </FormField>
-          <FormField
-            name={['streamSettings', 'tlsSettings', 'echSockopt', 'tcpFastOpen']}
-            label={t('pages.inbounds.form.tcpFastOpen')}
-            valueProp="checked"
-          >
-            <Switch />
-          </FormField>
-          <FormField
-            name={['streamSettings', 'tlsSettings', 'echSockopt', 'tcpMptcp']}
-            label={t('pages.inbounds.form.multipathTcp')}
-            valueProp="checked"
-          >
-            <Switch />
-          </FormField>
-        </>
-      )}
-    </>
-  );
-}
-
 export default function TlsForm({
   saving,
   setCertFromPanel,
@@ -226,11 +169,20 @@ export default function TlsForm({
   clearEchCert,
 }: TlsFormProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const { control } = useFormContext();
   const { fields, append, remove } = useFieldArray({
     control,
     name: 'streamSettings.tlsSettings.certificates',
   });
+  const cipherSuites = useWatch({ control, name: 'streamSettings.tlsSettings.cipherSuites' });
+  const fingerprint = useWatch({
+    control,
+    name: 'streamSettings.tlsSettings.settings.fingerprint',
+  });
+  // An empty fingerprint is fine: share links pin it to unsafe whenever cs is set.
+  const cipherSuitesIgnoredByClients =
+    Boolean(cipherSuites) && Boolean(fingerprint) && fingerprint !== UTLS_FINGERPRINT.UTLS_UNSAFE;
   return (
     <>
       <FormField name={['streamSettings', 'tlsSettings', 'serverName']} label="SNI">
@@ -239,19 +191,28 @@ export default function TlsForm({
       <FormField
         name={['streamSettings', 'tlsSettings', 'cipherSuites']}
         label={t('pages.inbounds.form.cipherSuites')}
+        extra={
+          cipherSuitesIgnoredByClients ? (
+            <Typography.Text type="warning" data-testid="cipher-suites-fingerprint-warning">
+              {t('pages.inbounds.form.cipherSuitesNeedUnsafe')}
+            </Typography.Text>
+          ) : undefined
+        }
       >
         <CipherSuitesSelect placeholder={t('pages.inbounds.form.autoOption')} />
       </FormField>
-      <Form.Item label={t('pages.inbounds.form.minMaxVersion')}>
+      <Form.Item htmlFor={`${uid}-minVersion`} label={t('pages.inbounds.form.minMaxVersion')}>
         <Space.Compact block>
           <FormField name={['streamSettings', 'tlsSettings', 'minVersion']} noStyle>
-            <Select
+            <NativeSelect
+              id={`${uid}-minVersion`}
               style={{ width: '50%' }}
               options={Object.values(TLS_VERSION_OPTION).map((v) => ({ value: v, label: v }))}
             />
           </FormField>
           <FormField name={['streamSettings', 'tlsSettings', 'maxVersion']} noStyle>
-            <Select
+            <NativeSelect
+              aria-label={t('pages.inbounds.form.maxVersion')}
               style={{ width: '50%' }}
               options={Object.values(TLS_VERSION_OPTION).map((v) => ({ value: v, label: v }))}
             />
@@ -259,7 +220,7 @@ export default function TlsForm({
         </Space.Compact>
       </Form.Item>
       <FormField name={['streamSettings', 'tlsSettings', 'settings', 'fingerprint']} label="uTLS">
-        <Select
+        <NativeSelect
           options={[
             { value: '', label: 'None' },
             ...Object.values(UTLS_FINGERPRINT).map((fp) => ({ value: fp, label: fp })),
@@ -269,6 +230,7 @@ export default function TlsForm({
       <FormField name={['streamSettings', 'tlsSettings', 'alpn']} label="ALPN">
         <Select
           mode="multiple"
+          tagRender={selectTagRender}
           tokenSeparators={[',']}
           style={{ width: '100%' }}
           options={Object.values(ALPN_OPTION).map((a) => ({ value: a, label: a }))}
@@ -281,6 +243,7 @@ export default function TlsForm({
       >
         <Select
           mode="tags"
+          tagRender={selectTagRender}
           tokenSeparators={[',', ' ']}
           style={{ width: '100%' }}
           options={['X25519MLKEM768', 'X25519', 'P-256', 'P-384', 'P-521'].map((c) => ({
@@ -330,7 +293,7 @@ export default function TlsForm({
             })
           }
         >
-          <PlusOutlined />
+          <PlusOutlined aria-hidden />
         </Button>
       </Form.Item>
       {fields.map((field, idx) => (
@@ -351,7 +314,6 @@ export default function TlsForm({
       >
         <Input placeholder="/path/to/sslkeylog.txt" />
       </FormField>
-      <EchSockoptSection />
       <FormField
         name={['streamSettings', 'tlsSettings', 'echServerKeys']}
         label={t('pages.inbounds.form.echKey')}
@@ -375,6 +337,7 @@ export default function TlsForm({
         </Space>
       </Form.Item>
       <Form.Item
+        htmlFor={`${uid}-pinnedPeerCertSha256`}
         label={t('pages.inbounds.form.pinnedPeerCertSha256')}
         tooltip={t('pages.inbounds.form.pinnedPeerCertSha256Tip')}
       >
@@ -384,25 +347,33 @@ export default function TlsForm({
             noStyle
           >
             <Select
+              id={`${uid}-pinnedPeerCertSha256`}
+              aria-describedby={`${uid}-pinnedPeerCertSha256-hint`}
               mode="tags"
+              tagRender={selectTagRender}
               tokenSeparators={[',', ' ']}
               placeholder={t('pages.inbounds.form.pinnedPeerCertSha256Placeholder')}
               style={{ width: 'calc(100% - 64px)' }}
             />
           </FormField>
           <Button
-            icon={<FileProtectOutlined />}
+            icon={<FileProtectOutlined aria-hidden />}
             onClick={pinFromCert}
             loading={saving}
+            aria-label={t('pages.inbounds.form.pinFromCert')}
             title={t('pages.inbounds.form.pinFromCert')}
           />
           <Button
-            icon={<CloudDownloadOutlined />}
+            icon={<CloudDownloadOutlined aria-hidden />}
             onClick={() => pinFromRemote()}
             loading={saving}
+            aria-label={t('pages.inbounds.form.pinFromRemote')}
             title={t('pages.inbounds.form.pinFromRemote')}
           />
         </Space.Compact>
+        <span id={`${uid}-pinnedPeerCertSha256-hint`} hidden>
+          {t('pages.inbounds.form.pinnedPeerCertSha256Tip')}
+        </span>
       </Form.Item>
       <FormField
         name={['streamSettings', 'tlsSettings', 'settings', 'verifyPeerCertByName']}

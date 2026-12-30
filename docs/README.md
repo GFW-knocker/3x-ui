@@ -19,7 +19,7 @@
   <a href="https://github.com/GFW-knocker/3x-ui/actions/workflows/docs-ci.yml"><img src="https://github.com/GFW-knocker/3x-ui/actions/workflows/docs-ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License: GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Next.js-16-black?style=flat-square&logo=next.js" alt="Next.js 16" />
-  <img src="https://img.shields.io/badge/Fumadocs-16-0ea5e9?style=flat-square" alt="Fumadocs 16" />
+  <img src="https://img.shields.io/badge/Fumadocs-17-0ea5e9?style=flat-square" alt="Fumadocs 17" />
 </p>
 
 ---
@@ -100,7 +100,6 @@ content/docs/    # MDX documentation, one folder per locale (en · fa · ru · z
 lib/             # source config, i18n, GitHub stats, and the unit-tested lib/xray logic
 public/          # static assets — logos, favicon, openapi.json
 scripts/         # build-time scripts (API reference generation)
-source.config.ts # Fumadocs MDX schema & collection config
 next.config.mjs  # Next.js config (static-export gating)
 proxy.ts         # i18n middleware
 ```

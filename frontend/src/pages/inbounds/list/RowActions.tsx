@@ -3,7 +3,6 @@ import { Button, Dropdown, type MenuProps } from 'antd';
 import {
   MoreOutlined,
   EditOutlined,
-  QrcodeOutlined,
   CopyOutlined,
   ExportOutlined,
   RetweetOutlined,
@@ -15,7 +14,7 @@ import {
   UsergroupDeleteOutlined,
 } from '@ant-design/icons';
 
-import { isInboundMultiUser, showQrCodeMenu } from './helpers';
+import { isInboundMultiUser } from './helpers';
 import type { DBInboundRecord, RowAction } from './types';
 
 interface RowActionsMenuProps {
@@ -24,6 +23,7 @@ interface RowActionsMenuProps {
   hasClients: boolean;
   onClick: (key: RowAction) => void;
   isMobile?: boolean;
+  canMove?: boolean;
 }
 
 export function buildRowActionsMenu({
@@ -32,100 +32,125 @@ export function buildRowActionsMenu({
   t,
   isMobile,
   hasClients,
+  canMove,
 }: {
   record: DBInboundRecord;
   subEnable: boolean;
   t: (k: string) => string;
   isMobile?: boolean;
   hasClients?: boolean;
+  canMove?: boolean;
 }): MenuProps['items'] {
   const items: MenuProps['items'] = [];
   if (isMobile) {
-    items.push({ key: 'edit', icon: <EditOutlined />, label: t('edit') });
-  }
-  if (showQrCodeMenu(record)) {
-    items.push({ key: 'qrcode', icon: <QrcodeOutlined />, label: t('qrCode') });
+    items.push({ key: 'edit', icon: <EditOutlined aria-hidden />, label: t('edit') });
   }
   if (isInboundMultiUser(record)) {
-    items.push({ key: 'export', icon: <ExportOutlined />, label: t('pages.inbounds.export') });
+    items.push({
+      key: 'export',
+      icon: <ExportOutlined aria-hidden />,
+      label: t('pages.inbounds.export'),
+    });
     if (subEnable) {
       items.push({
         key: 'subs',
-        icon: <ExportOutlined />,
+        icon: <ExportOutlined aria-hidden />,
         label: `${t('pages.inbounds.export')} — ${t('pages.settings.subSettings')}`,
       });
     }
   } else {
     items.push({
       key: 'showInfo',
-      icon: <InfoCircleOutlined />,
+      icon: <InfoCircleOutlined aria-hidden />,
       label: t('pages.inbounds.inboundInfo'),
     });
   }
   items.push({
     key: 'clipboard',
-    icon: <CopyOutlined />,
+    icon: <CopyOutlined aria-hidden />,
     label: t('pages.inbounds.exportInbound'),
   });
   items.push({
     key: 'resetTraffic',
-    icon: <RetweetOutlined />,
+    icon: <RetweetOutlined aria-hidden />,
     label: t('pages.inbounds.resetTraffic'),
   });
-  items.push({ key: 'clone', icon: <BlockOutlined />, label: t('pages.inbounds.clone') });
+  items.push({
+    key: 'clone',
+    icon: <BlockOutlined aria-hidden />,
+    label: t('pages.inbounds.clone'),
+  });
+  if (canMove) {
+    items.push({
+      key: 'move',
+      icon: <RetweetOutlined aria-hidden />,
+      label: t('pages.inbounds.move.title'),
+    });
+  }
   if (isInboundMultiUser(record)) {
     items.push({
       key: 'attachExisting',
-      icon: <UsergroupAddOutlined />,
+      icon: <UsergroupAddOutlined aria-hidden />,
       label: t('pages.inbounds.attachExistingClients'),
     });
   }
   if (isInboundMultiUser(record) && hasClients) {
     items.push({
       key: 'attachClients',
-      icon: <UsergroupAddOutlined />,
+      icon: <UsergroupAddOutlined aria-hidden />,
       label: t('pages.inbounds.attachClients'),
     });
     items.push({
       key: 'detachClients',
-      icon: <UsergroupDeleteOutlined />,
+      icon: <UsergroupDeleteOutlined aria-hidden />,
       label: t('pages.inbounds.detachClients'),
     });
     items.push({
       key: 'addToGroup',
-      icon: <TagsOutlined />,
+      icon: <TagsOutlined aria-hidden />,
       label: t('pages.inbounds.addClientsToGroup'),
     });
     items.push({ type: 'divider' });
     items.push({
       key: 'delAllClients',
-      icon: <UsergroupDeleteOutlined />,
+      icon: <UsergroupDeleteOutlined aria-hidden />,
       danger: true,
       label: t('pages.inbounds.delAllClients'),
     });
   } else {
     items.push({ type: 'divider' });
   }
-  items.push({ key: 'delete', icon: <DeleteOutlined />, danger: true, label: t('delete') });
+  items.push({
+    key: 'delete',
+    icon: <DeleteOutlined aria-hidden />,
+    danger: true,
+    label: t('delete'),
+  });
   return items;
 }
 
-export function RowActionsCell({ record, subEnable, hasClients, onClick }: RowActionsMenuProps) {
+export function RowActionsCell({
+  record,
+  subEnable,
+  hasClients,
+  onClick,
+  canMove,
+}: RowActionsMenuProps) {
   const { t } = useTranslation();
   return (
-    <div className="action-buttons">
+    <div className="inbound-row-actions">
       <Button
         type="text"
         size="small"
         style={{ fontSize: 16 }}
-        icon={<EditOutlined />}
+        icon={<EditOutlined aria-hidden />}
         aria-label={t('edit')}
         onClick={() => onClick('edit')}
       />
       <Dropdown
         trigger={['click']}
         menu={{
-          items: buildRowActionsMenu({ record, subEnable, t, hasClients }),
+          items: buildRowActionsMenu({ record, subEnable, t, hasClients, canMove }),
           onClick: ({ key }) => onClick(key as RowAction),
         }}
       >
@@ -133,7 +158,7 @@ export function RowActionsCell({ record, subEnable, hasClients, onClick }: RowAc
           type="text"
           size="small"
           style={{ fontSize: 16 }}
-          icon={<MoreOutlined />}
+          icon={<MoreOutlined aria-hidden />}
           aria-label={t('more')}
         />
       </Dropdown>

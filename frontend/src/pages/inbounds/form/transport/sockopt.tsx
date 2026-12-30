@@ -1,7 +1,10 @@
+import { NativeSelect } from '@/components/form/NativeSelect';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Form, InputNumber, Segmented, Select, Switch } from 'antd';
-import { Controller, useFormContext, useWatch } from 'react-hook-form';
+import { Alert, AutoComplete, Form, InputNumber, Segmented, Select, Switch } from 'antd';
+import { useFormContext, useWatch } from 'react-hook-form';
 
+import { selectTagRender } from '@/components/form';
 import { FormField } from '@/components/form/rhf';
 import { SockoptCustomField } from '@/lib/xray/forms/fields';
 import { TCP_CONGESTION_OPTION } from '@/schemas/primitives';
@@ -28,6 +31,7 @@ export default function SockoptForm({
   network: string;
 }) {
   const { t } = useTranslation();
+  const uid = useId();
   const { control, getValues, setValue } = useFormContext();
   const sock = useWatch({ control, name: 'streamSettings.sockopt' });
   const on = !!sock && typeof sock === 'object' && Object.keys(sock).length > 0;
@@ -101,6 +105,8 @@ export default function SockoptForm({
             tooltip={t('pages.inbounds.form.realClientIpHint')}
           >
             <Segmented
+              aria-label={t('pages.inbounds.form.realClientIp')}
+              aria-describedby={`${uid}-real-client-ip-hint`}
               value={presetValue}
               onChange={(v) => applyRealClientIpPreset(v as RealClientIpPreset)}
               options={[
@@ -112,6 +118,9 @@ export default function SockoptForm({
                 { value: 'proxy', label: t('pages.inbounds.form.realClientIpPresetProxyProtocol') },
               ]}
             />
+            <span id={`${uid}-real-client-ip-hint`} hidden>
+              {t('pages.inbounds.form.realClientIpHint')}
+            </span>
           </Form.Item>
           {trustedMismatch && (
             <Alert
@@ -139,13 +148,13 @@ export default function SockoptForm({
             name={['streamSettings', 'sockopt', 'tcpKeepAliveInterval']}
             label={t('pages.inbounds.form.tcpKeepAliveInterval')}
           >
-            <InputNumber min={0} />
+            <InputNumber min={-2_147_483_648} max={2_147_483_647} precision={0} />
           </FormField>
           <FormField
             name={['streamSettings', 'sockopt', 'tcpKeepAliveIdle']}
             label={t('pages.inbounds.form.tcpKeepAliveIdle')}
           >
-            <InputNumber min={0} />
+            <InputNumber min={-2_147_483_648} max={2_147_483_647} precision={0} />
           </FormField>
           <FormField
             name={['streamSettings', 'sockopt', 'tcpMaxSeg']}
@@ -182,6 +191,14 @@ export default function SockoptForm({
             <Switch />
           </FormField>
           <FormField
+            name={['streamSettings', 'sockopt', 'tcpMptcp']}
+            label={t('pages.inbounds.form.multipathTcp')}
+            tooltip={t('pages.inbounds.form.multipathTcpListenHint')}
+            valueProp="checked"
+          >
+            <Switch />
+          </FormField>
+          <FormField
             name={['streamSettings', 'sockopt', 'penetrate']}
             label={t('pages.inbounds.form.penetrate')}
             valueProp="checked"
@@ -199,13 +216,14 @@ export default function SockoptForm({
             name={['streamSettings', 'sockopt', 'tcpcongestion']}
             label={t('pages.inbounds.form.tcpCongestion')}
           >
-            <Select
-              style={{ width: '50%' }}
-              options={Object.values(TCP_CONGESTION_OPTION).map((c) => ({ value: c, label: c }))}
+            <AutoComplete
+              allowClear
+              options={Object.values(TCP_CONGESTION_OPTION).map((v) => ({ value: v, label: v }))}
+              placeholder={t('pages.inbounds.form.systemDefault')}
             />
           </FormField>
           <FormField name={['streamSettings', 'sockopt', 'tproxy']} label="TProxy">
-            <Select
+            <NativeSelect
               style={{ width: '50%' }}
               options={[
                 { value: 'off', label: 'Off' },
@@ -221,6 +239,7 @@ export default function SockoptForm({
           >
             <Select
               mode="tags"
+              tagRender={selectTagRender}
               style={{ width: '100%' }}
               tokenSeparators={[',']}
               options={[
@@ -231,13 +250,9 @@ export default function SockoptForm({
               ]}
             />
           </FormField>
-          <Controller
-            control={control}
-            name="streamSettings.sockopt.customSockopt"
-            render={({ field }) => (
-              <SockoptCustomField value={field.value} onChange={field.onChange} />
-            )}
-          />
+          <FormField name={['streamSettings', 'sockopt', 'customSockopt']} noStyle>
+            <SockoptCustomField />
+          </FormField>
         </>
       )}
     </>

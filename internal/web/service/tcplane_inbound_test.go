@@ -59,8 +59,9 @@ func TestTcpLaneInboundsBuildInXray(t *testing.T) {
 // TLS, or the core fails to listen and every inbound goes down with it.
 func TestAddInbound_HysteriaTransportOnOtherProtocols(t *testing.T) {
 	setupConflictDB(t)
-	const tls = `"security":"tls","tlsSettings":{"alpn":["h3"],
-		"certificates":[{"certificateFile":"/etc/ssl/certs/lane.crt","keyFile":"/etc/ssl/private/lane.key"}]}`
+	cert, key := writeTestCertificate(t)
+	tls := fmt.Sprintf(`"security":"tls","tlsSettings":{"alpn":["h3"],
+		"certificates":[{"certificateFile":%q,"keyFile":%q}]}`, cert, key)
 	vless := `{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","email":"hy-%d"}],"decryption":"none"}`
 	cases := []struct {
 		name     string
@@ -102,9 +103,10 @@ func TestAddInbound_HysteriaTransportOnOtherProtocols(t *testing.T) {
 
 func TestUpdateInbound_RejectsHyTcpWithoutAuth(t *testing.T) {
 	setupConflictDB(t)
-	stream := `{"network":"hytcp","security":"tls","tlsSettings":{"alpn":["h3"],
-		"certificates":[{"certificateFile":"/etc/ssl/certs/lane.crt","keyFile":"/etc/ssl/private/lane.key"}]},
-		"hytcpSettings":{"version":2,"auth":"hyauth"}}`
+	cert, key := writeTestCertificate(t)
+	stream := fmt.Sprintf(`{"network":"hytcp","security":"tls","tlsSettings":{"alpn":["h3"],
+		"certificates":[{"certificateFile":%q,"keyFile":%q}]},
+		"hytcpSettings":{"version":2,"auth":"hyauth"}}`, cert, key)
 	in := &model.Inbound{
 		Tag: "hy-upd", Enable: true, Listen: "0.0.0.0", Port: 46200, Protocol: model.VLESS,
 		Settings:       `{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30813","email":"hy-upd"}],"decryption":"none"}`,

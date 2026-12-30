@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -15,8 +16,9 @@ func TestQuicInboundReachesXrayConfig(t *testing.T) {
 		"security": "chacha20-poly1305", "key": "s3cret", "header": map[string]any{"type": "wechat-video"},
 	}
 	rawQuic, _ := json.Marshal(quicSettings)
+	cert, key := writeTestCertificate(t)
 	streams := map[string]string{
-		"tls":  `{"network":"quic","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"c.pem","keyFile":"k.pem"}]},"quicSettings":` + string(rawQuic) + `}`,
+		"tls":  `{"network":"quic","security":"tls","tlsSettings":{"certificates":[` + fmt.Sprintf(`{"certificateFile":%q,"keyFile":%q}`, cert, key) + `]},"quicSettings":` + string(rawQuic) + `}`,
 		"none": `{"network":"quic","security":"none","quicSettings":` + string(rawQuic) + `}`,
 	}
 	for name, stream := range streams {

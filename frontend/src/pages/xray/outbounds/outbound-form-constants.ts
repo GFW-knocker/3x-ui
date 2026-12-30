@@ -1,8 +1,10 @@
+import { canUseHyTcp } from '@/lib/xray/protocol-capabilities';
 import {
   ALPN_OPTION,
   Address_Port_Strategy,
   MODE_OPTION,
   OutboundProtocols as Protocols,
+  REALITY_FINGERPRINTS,
   TLS_FLOW_CONTROL,
   USERS_SECURITY,
   UTLS_FINGERPRINT,
@@ -16,6 +18,10 @@ export const FLOW_OPTIONS = Object.values(TLS_FLOW_CONTROL).map((v) => ({ value:
 export const SS_METHOD_OPTIONS = SSMethodSchema.options.map((v) => ({ value: v, label: v }));
 export const MODE_OPTIONS = Object.values(MODE_OPTION).map((v) => ({ value: v, label: v }));
 export const UTLS_OPTIONS = Object.values(UTLS_FINGERPRINT).map((v) => ({ value: v, label: v }));
+export const REALITY_FINGERPRINT_OPTIONS = REALITY_FINGERPRINTS.map((v) => ({
+  value: v,
+  label: v,
+}));
 export const ALPN_OPTIONS = Object.values(ALPN_OPTION).map((v) => ({ value: v, label: v }));
 export const ADDRESS_PORT_STRATEGY_OPTIONS = Object.values(Address_Port_Strategy).map((v) => ({
   value: v,
@@ -26,18 +32,6 @@ export const TARGET_STRATEGY_OPTIONS = OutboundDomainStrategySchema.options.map(
   label: v,
 }));
 
-// canEnableMux mirrors the adapter's helper but lives here so the modal
-// can show/hide the Mux section without going through the adapter.
-export const MUX_PROTOCOLS = new Set<string>([
-  'vmess',
-  'vless',
-  'mvless',
-  'trojan',
-  'shadowsocks',
-  'http',
-  'socks',
-]);
-
 export const NETWORK_OPTIONS: { value: string; label: string }[] = [
   { value: 'tcp', label: 'RAW' },
   { value: 'kcp', label: 'mKCP' },
@@ -47,6 +41,7 @@ export const NETWORK_OPTIONS: { value: string; label: string }[] = [
   { value: 'grpc', label: 'gRPC' },
   { value: 'httpupgrade', label: 'HTTPUpgrade' },
   { value: 'xhttp', label: 'XHTTP' },
+  { value: 'xdrive', label: 'XDRIVE' },
 ];
 
 export const HYTCP_NETWORK_OPTION = { value: 'hytcp', label: 'Hysteria over TCP lanes' };
@@ -56,6 +51,16 @@ export const HYSTERIA_NETWORK_OPTIONS: { value: string; label: string }[] = [
   { value: 'hysteria', label: 'Hysteria (UDP)' },
   HYTCP_NETWORK_OPTION,
 ];
+
+// xray-core 26.10.17 (#7182) carries only VLESS over XDRIVE; hytcp takes the protocols
+// canUseHyTcp names.
+export function networkOptionsFor(protocol: string): { value: string; label: string }[] {
+  const options =
+    protocol === 'vless'
+      ? NETWORK_OPTIONS
+      : NETWORK_OPTIONS.filter((option) => option.value !== 'xdrive');
+  return canUseHyTcp(protocol) ? [...options, HYTCP_NETWORK_OPTION] : options;
+}
 
 // Protocols whose form schema carries a flat connect target — these all
 // get the shared "server" sub-block (address + port) at the top of the

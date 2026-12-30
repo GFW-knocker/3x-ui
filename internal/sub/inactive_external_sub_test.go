@@ -12,6 +12,7 @@ import (
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database"
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
+	"github.com/GFW-knocker/3x-ui/v3/internal/web/service"
 	"github.com/GFW-knocker/3x-ui/v3/internal/xray"
 )
 
@@ -49,7 +50,7 @@ func TestInactiveExternalOnlySubRemainsKnownWithoutExposingLinks(t *testing.T) {
 
 	for _, state := range states {
 		t.Run(state.name, func(t *testing.T) {
-			initSubDB(t)
+			initSubFetchDB(t)
 			subID := "external-" + state.name
 			email := state.name + "@example.com"
 			seedInactiveExternalOnlySub(t, subID, email, state.enabled, state.expiry)
@@ -74,8 +75,11 @@ func TestInactiveExternalOnlySubRemainsKnownWithoutExposingLinks(t *testing.T) {
 					}
 					req := httptest.NewRequest(http.MethodGet, path, nil)
 					req.Host = "sub.example.com"
+					service.StartTrafficWriter()
+					t.Cleanup(service.StopTrafficWriter)
 					w := httptest.NewRecorder()
 					router.ServeHTTP(w, req)
+					service.StopTrafficWriter()
 
 					if w.Code != http.StatusOK {
 						t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
@@ -111,5 +115,27 @@ func TestInactiveExternalOnlySubRemainsKnownWithoutExposingLinks(t *testing.T) {
 				t.Fatalf("HTML page did not render an empty links list: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+// Clients stored without a subId share no subscription; a blank key must not
+// select all of them. The routes never pass one, in-process callers can.
+func TestBlankSubIdResolvesToNothing(t *testing.T) {
+	for _, subId := range []string{"", " "} {
+		seedSubDB(t)
+		seedSubInbound(t, subId, "one", 4431, 1, `{"network":"tcp","security":"none"}`)
+		seedSubInbound(t, subId, "two", 4432, 2, `{"network":"tcp","security":"none"}`)
+		seedInactiveExternalOnlySub(t, subId, "ext@e", true, time.Now().Add(time.Hour).UnixMilli())
+
+		links, emails, _, _, err := NewSubService("").GetSubs(subId, "req.example.com")
+		if err != nil || len(links) != 0 || len(emails) != 0 {
+			t.Errorf("GetSubs(%q) = %v, %v, %v; want nothing", subId, links, emails, err)
+		}
+		if out, _, err := NewSubJsonService("", "", "", "", NewSubService("")).GetJson(subId, "req.example.com", false); err != nil || out != "" {
+			t.Errorf("GetJson(%q) = %q, %v; want nothing", subId, out, err)
+		}
+		if out, _, err := NewSubClashService(false, "", false, NewSubService("")).GetClash(subId, "req.example.com"); err != nil || out != "" {
+			t.Errorf("GetClash(%q) = %q, %v; want nothing", subId, out, err)
+		}
 	}
 }

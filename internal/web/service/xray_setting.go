@@ -1,16 +1,23 @@
 package service
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"net/netip"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/robfig/cron/v3"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/amneziawg"
 	"github.com/GFW-knocker/3x-ui/v3/internal/database"
 	"github.com/GFW-knocker/3x-ui/v3/internal/util/common"
+	"github.com/GFW-knocker/3x-ui/v3/internal/util/outboundcompat"
 	"github.com/GFW-knocker/3x-ui/v3/internal/xray"
 )
 
@@ -23,7 +30,31 @@ type XraySettingService struct {
 const (
 	unencryptedOutboundProhibitedError = "without TLS or other encryption is prohibited unless the server address is a private IP or domain"
 	unencryptedOutboundMinimumVersion  = "26.7.11"
+	narrowedPrivateIPMinimumVersion    = "26.10.29"
 )
+
+// legacyPrivateIPPrefixes is the "private" set xray-core 26.7.11 to 26.10.28 let an unencrypted
+// vless/trojan outbound reach; 26.10.29 (#7249) narrowed it to RFC 1918, loopback and link-local.
+var legacyPrivateIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/3"),
+	netip.MustParsePrefix("::/127"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
 
 func (s *XraySettingService) SaveXraySetting(newXraySettings string) error {
 	// The frontend round-trips the whole getXraySetting response back
@@ -32,7 +63,25 @@ func (s *XraySettingService) SaveXraySetting(newXraySettings string) error {
 	// back here. Strip it before validation/storage, otherwise we save
 	// garbage the next read can't recover from without this same call.
 	newXraySettings = UnwrapXrayTemplateConfig(newXraySettings)
+	var sections struct {
+		Routing json.RawMessage `json:"routing"`
+	}
+	if err := json.Unmarshal([]byte(newXraySettings), &sections); err == nil {
+		if err := xray.ValidateRouting(sections.Routing); err != nil {
+			return common.NewError("xray template", err)
+		}
+	}
+	return s.saveEditedTemplate(newXraySettings)
+}
+
+// saveEditedTemplate stores a stored template after the panel's own edit of it. It lets a broken
+// routing rule through: that rule is not part of the edit, and refusing would lose the edit.
+func (s *XraySettingService) saveEditedTemplate(newXraySettings string) error {
+	newXraySettings, _ = outboundcompat.UpgradeTemplate(newXraySettings, outboundcompat.Upgrade)
 	if err := s.CheckXrayConfig(newXraySettings); err != nil {
+		return err
+	}
+	if err := checkOutboundChange(database.GetDB(), newXraySettings); err != nil {
 		return err
 	}
 	if hoisted, err := EnsureStatsRouting(newXraySettings); err == nil {
@@ -52,6 +101,32 @@ func (s *XraySettingService) CheckXrayConfig(XrayTemplateConfig string) error {
 	err := json.Unmarshal([]byte(XrayTemplateConfig), xrayConfig)
 	if err != nil {
 		return common.NewError("xray template config invalid:", err)
+	}
+	if err := checkTemplateLuaScripts(xrayConfig); err != nil {
+		return err
+	}
+	if err := checkTemplateGeodata([]byte(xrayConfig.Geodata)); err != nil {
+		return err
+	}
+	for _, inbound := range xrayConfig.InboundConfigs {
+		if err := validateFinalMaskSalamander(string(inbound.StreamSettings)); err != nil {
+			return common.NewError("xray template inbound \""+inbound.Tag+"\":", err)
+		}
+		if err := validateXDriveStorage(string(inbound.StreamSettings)); err != nil {
+			return common.NewError("xray template inbound \""+inbound.Tag+"\":", err)
+		}
+		if err := validateXDriveInbound(inbound.Protocol, string(inbound.Settings), string(inbound.StreamSettings)); err != nil {
+			return common.NewError("xray template inbound \""+inbound.Tag+"\":", err)
+		}
+		if err := validateVlessTestseed(inbound.Protocol, string(inbound.Settings)); err != nil {
+			return common.NewError("xray template inbound \""+inbound.Tag+"\":", err)
+		}
+		if err := validateTunSettings(inbound.Protocol, string(inbound.Settings)); err != nil {
+			return common.NewError("xray template inbound \""+inbound.Tag+"\":", err)
+		}
+		if err := templateInboundCoreBuildError(inbound); err != nil {
+			return common.NewError("xray core rejects inbound \""+inbound.Tag+"\":", err)
+		}
 	}
 	if len(xrayConfig.OutboundConfigs) > 0 {
 		var outbounds []json.RawMessage
@@ -77,8 +152,19 @@ func (s *XraySettingService) CheckXrayConfig(XrayTemplateConfig string) error {
 				}
 				continue
 			}
+			var probe struct {
+				Tag            string          `json:"tag"`
+				StreamSettings json.RawMessage `json:"streamSettings"`
+			}
+			_ = json.Unmarshal(outbound, &probe)
+			if err := validateFinalMaskSalamander(string(probe.StreamSettings)); err != nil {
+				return common.NewError("xray template outbound \""+probe.Tag+"\":", err)
+			}
+			if err := validateXDriveStorage(string(probe.StreamSettings)); err != nil {
+				return common.NewError("xray template outbound \""+probe.Tag+"\":", err)
+			}
 			if err := xray.ValidateOutboundConfig(outbound); err != nil {
-				if shouldSkipLegacyUnencryptedOutboundRejection(coreVersion, err) {
+				if shouldSkipLegacyUnencryptedOutboundRejection(coreVersion, outbound, err) {
 					continue
 				}
 				tagged := struct {
@@ -92,16 +178,83 @@ func (s *XraySettingService) CheckXrayConfig(XrayTemplateConfig string) error {
 	return nil
 }
 
-// shouldSkipLegacyUnencryptedOutboundRejection lets an older running Xray
-// core accept an outbound that the newer embedded validator rejects solely
-// because it is unencrypted and targets a public address. Unknown or malformed
-// versions preserve the embedded validator's strict behavior.
-func shouldSkipLegacyUnencryptedOutboundRejection(coreVersion string, err error) bool {
+// checkTemplateLuaScripts refuses the Lua scripts xray-core 26.10.17 refuses (#7136): any routing
+// "script", since SaveXraySetting always keeps the api rule, and a dns "script" beside refused settings.
+func checkTemplateLuaScripts(cfg *xray.Config) error {
+	var routing map[string]any
+	if json.Unmarshal(cfg.RouterConfig, &routing) == nil {
+		if script, _ := routing["script"].(string); script != "" {
+			return common.NewError(`xray template routing: "script" cannot be used, xray-core refuses it beside routing rules and the panel always keeps its api rule.`)
+		}
+	}
+	var dns map[string]any
+	if json.Unmarshal(cfg.DNSConfig, &dns) == nil && dnsScriptRefused(dns) {
+		return common.NewError(`xray template dns: "script" cannot be used with disableFallback, disableFallbackIfMatch, enableParallelQuery, or a server's domains, skipFallback or finalQuery.`)
+	}
+	return nil
+}
+
+// checkTemplateGeodata applies the checks xray-core 26.10.29 (#7267) runs on a scheduled geodata
+// section only when the core starts, where a refusal stops every inbound.
+func checkTemplateGeodata(raw []byte) error {
+	var geodata struct {
+		Cron   string `json:"cron"`
+		Assets []struct {
+			File string `json:"file"`
+		} `json:"assets"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &geodata) != nil || geodata.Cron == "" {
+		return nil
+	}
+	if len(geodata.Assets) > 100 {
+		return common.NewError("xray template geodata: xray-core supports at most 100 assets.")
+	}
+	for _, asset := range geodata.Assets {
+		if !strings.EqualFold(filepath.Ext(asset.File), ".dat") {
+			return common.NewError(`xray template geodata: file extension must be .dat, not "` + asset.File + `".`)
+		}
+	}
+	schedule, err := cron.ParseStandard(geodata.Cron)
+	if err != nil {
+		return common.NewError("xray template geodata: invalid geodata cron:", err)
+	}
+	if interval, ok := schedule.(cron.ConstantDelaySchedule); ok && interval.Delay < time.Minute {
+		return common.NewError("xray template geodata: the cron interval must be at least 1 minute.")
+	}
+	return nil
+}
+
+// shouldSkipLegacyUnencryptedOutboundRejection keeps an unencrypted outbound the running core still
+// allows: any address before 26.7.11, a legacy-private IP before 26.10.29; unknown versions stay strict.
+func shouldSkipLegacyUnencryptedOutboundRejection(coreVersion string, outbound []byte, err error) bool {
 	if err == nil || !strings.Contains(err.Error(), unencryptedOutboundProhibitedError) {
 		return false
 	}
-	comparison, ok := compareXrayCoreVersions(coreVersion, unencryptedOutboundMinimumVersion)
-	return ok && comparison < 0
+	if comparison, ok := compareXrayCoreVersions(coreVersion, unencryptedOutboundMinimumVersion); !ok {
+		return false
+	} else if comparison < 0 {
+		return true
+	}
+	comparison, _ := compareXrayCoreVersions(coreVersion, narrowedPrivateIPMinimumVersion)
+	if comparison >= 0 {
+		return false
+	}
+	addr, parseErr := netip.ParseAddr(unencryptedOutboundServerAddress(outbound))
+	if parseErr != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return slices.ContainsFunc(legacyPrivateIPPrefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
+func unencryptedOutboundServerAddress(outbound []byte) string {
+	var probe struct {
+		Settings struct {
+			Address string `json:"address"`
+		} `json:"settings"`
+	}
+	_ = json.Unmarshal(outbound, &probe)
+	return probe.Settings.Address
 }
 
 func compareXrayCoreVersions(a, b string) (int, bool) {
@@ -219,7 +372,7 @@ func (s *XraySettingService) UpdateWarpXraySetting(warpData map[string]string, w
 		if err != nil {
 			return err
 		}
-		return s.SaveXraySetting(string(outJSON))
+		return s.saveEditedTemplate(string(outJSON))
 	}
 
 	return nil
@@ -300,9 +453,16 @@ func EnsureStatsRouting(raw string) (string, error) {
 		return raw, err
 	}
 
+	var sections struct {
+		Routing json.RawMessage `json:"routing"`
+	}
+	_ = json.Unmarshal([]byte(raw), &sections)
+	normalized := normalizeRoutingTargets(sections.Routing)
+	routingChanged := !bytes.Equal(normalized, sections.Routing)
+	routingChanged = normalizeTargetField(cfg, "routing", json.RawMessage(normalized)) || routingChanged
 	var routing map[string]json.RawMessage
-	if r, ok := cfg["routing"]; ok && len(r) > 0 {
-		if err := json.Unmarshal(r, &routing); err != nil {
+	if len(normalized) > 0 {
+		if err := json.Unmarshal(normalized, &routing); err != nil {
 			return raw, err
 		}
 	}
@@ -319,7 +479,15 @@ func EnsureStatsRouting(raw string) (string, error) {
 
 	apiIdx := findApiRule(rules)
 	if apiIdx == 0 {
-		return raw, nil // already correct, don't churn the JSON
+		if !routingChanged {
+			return raw, nil
+		}
+		cfg["routing"] = json.RawMessage(normalized)
+		out, err := json.Marshal(cfg)
+		if err != nil {
+			return raw, err
+		}
+		return string(out), nil
 	}
 
 	var apiRule map[string]any
@@ -361,29 +529,7 @@ func isApiRule(rule map[string]any) bool {
 	if outTag, _ := rule["outboundTag"].(string); outTag != "api" {
 		return false
 	}
-	raw, ok := rule["inboundTag"]
-	if !ok {
-		return false
-	}
-	// inboundTag is usually []string but can come as []any from a
-	// roundtrip through map[string]any. Accept both shapes.
-	switch tags := raw.(type) {
-	case []any:
-		for _, t := range tags {
-			if s, ok := t.(string); ok && s == "api" {
-				return true
-			}
-		}
-	case []string:
-		if slices.Contains(tags, "api") {
-			return true
-		}
-	case string:
-		if tags == "api" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(readInboundTags(rule["inboundTag"]), "api")
 }
 
 // findApiRule returns the index of the routing rule that targets the

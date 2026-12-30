@@ -3,7 +3,10 @@ package sub
 import (
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/goccy/go-yaml"
 )
@@ -23,6 +26,7 @@ var yamlNonStringWords = map[string]bool{
 	"on": true, "On": true, "ON": true,
 	"off": true, "Off": true, "OFF": true,
 	"y": true, "Y": true, "n": true, "N": true,
+	"<<": true,
 }
 
 var yamlNonStringNumber = regexp.MustCompile(`^(?:` +
@@ -35,10 +39,57 @@ var yamlNonStringNumber = regexp.MustCompile(`^(?:` +
 	`)$`)
 
 func yamlScalarIsAmbiguous(s string) bool {
-	if s == "" {
+	// A leading "? " opens a complex key: bare, it breaks the profile or is lost from a key.
+	return s == "?" || strings.HasPrefix(s, "? ") || yamlNonStringWords[s] || yamlReadsAsNumber(s)
+}
+
+// yamlReadsAsNumber adds what mihomo's decoder accepts once it has dropped underscores:
+// Go integers such as "0B11", and a sign after a lowercase "0b" or "0o".
+func yamlReadsAsNumber(s string) bool {
+	if s == "" || !strings.ContainsRune("+-.0123456789", rune(s[0])) {
 		return false
 	}
-	return yamlNonStringWords[s] || yamlNonStringNumber.MatchString(s)
+	plain := strings.ReplaceAll(s, "_", "")
+	if yamlNonStringNumber.MatchString(plain) {
+		return true
+	}
+	isInteger := func(digits string, base int) bool {
+		_, intErr := strconv.ParseInt(digits, base, 64)
+		_, uintErr := strconv.ParseUint(digits, base, 64)
+		return intErr == nil || uintErr == nil
+	}
+	binary, isBinary := strings.CutPrefix(plain, "0b")
+	octal, isOctal := strings.CutPrefix(plain, "0o")
+	return isInteger(plain, 0) || isBinary && isInteger(binary, 2) || isOctal && isInteger(octal, 8)
+}
+
+func yamlKeyNeedsQuoting(key string) bool {
+	return yamlScalarIsAmbiguous(key) || yamlNeedsEscaping(key)
+}
+
+// yamlEscapedString is written double-quoted on one line: the encoder's block scalars
+// mishandle CR and the Unicode line breaks, so the text could continue as YAML.
+type yamlEscapedString string
+
+func (s yamlEscapedString) MarshalYAML() ([]byte, error) {
+	return []byte(strconv.Quote(string(s))), nil
+}
+
+func yamlNeedsEscaping(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	return strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) })
+}
+
+func quoteYAMLString(s string) any {
+	switch {
+	case yamlNeedsEscaping(s):
+		return yamlEscapedString(s)
+	case yamlScalarIsAmbiguous(s):
+		return yamlQuotedString(s)
+	}
+	return s
 }
 
 func quoteAmbiguousYAMLScalars(v any) any {
@@ -46,25 +97,36 @@ func quoteAmbiguousYAMLScalars(v any) any {
 		return nil
 	}
 	if s, ok := v.(string); ok {
-		if yamlScalarIsAmbiguous(s) {
-			return yamlQuotedString(s)
-		}
-		return s
+		return quoteYAMLString(s)
 	}
 
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Map:
 		out := make(map[string]any, rv.Len())
+		escapedKeys := false
 		iter := rv.MapRange()
 		for iter.Next() {
 			key, ok := iter.Key().Interface().(string)
 			if !ok {
 				return v
 			}
+			escapedKeys = escapedKeys || yamlKeyNeedsQuoting(key)
 			out[key] = quoteAmbiguousYAMLScalars(iter.Value().Interface())
 		}
-		return out
+		if !escapedKeys {
+			return out
+		}
+		// Only marshaler-typed keys escape, and only a map[any]any key keeps its type.
+		keyed := make(map[any]any, len(out))
+		for key, value := range out {
+			if yamlKeyNeedsQuoting(key) {
+				keyed[yamlEscapedString(key)] = value
+			} else {
+				keyed[key] = value
+			}
+		}
+		return keyed
 	case reflect.Slice, reflect.Array:
 		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
 			return v

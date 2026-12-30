@@ -1,10 +1,11 @@
 import { useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, QRCode, Tag, Tooltip, message } from 'antd';
+import { Alert, Button, QRCode, Tag, Tooltip, message } from 'antd';
 import { CopyOutlined, DownloadOutlined, PictureOutlined } from '@ant-design/icons';
 
 import { ClipboardManager, FileManager } from '@/utils';
 import { activateOnKey } from '@/utils/a11y';
+import { fitsInQrCode } from './capacity';
 import './QrPanel.css';
 
 interface QrPanelProps {
@@ -65,6 +66,7 @@ export default function QrPanel({
   const { t } = useTranslation();
   const [messageApi, messageContextHolder] = message.useMessage();
   const qrRef = useRef<HTMLDivElement | null>(null);
+  const qrFits = fitsInQrCode(value);
 
   async function copy() {
     const ok = await ClipboardManager.copyText(value);
@@ -90,13 +92,18 @@ export default function QrPanel({
           {remark}
         </Tag>
         <Tooltip title={t('copy')}>
-          <Button size="small" icon={<CopyOutlined />} aria-label={t('copy')} onClick={copy} />
+          <Button
+            size="small"
+            icon={<CopyOutlined aria-hidden />}
+            aria-label={t('copy')}
+            onClick={copy}
+          />
         </Tooltip>
-        {showQr && (
+        {showQr && qrFits && (
           <Tooltip title={t('downloadImage')}>
             <Button
               size="small"
-              icon={<PictureOutlined />}
+              icon={<PictureOutlined aria-hidden />}
               aria-label={t('downloadImage')}
               onClick={downloadImage}
             />
@@ -106,14 +113,15 @@ export default function QrPanel({
           <Tooltip title={t('download')}>
             <Button
               size="small"
-              icon={<DownloadOutlined />}
+              icon={<DownloadOutlined aria-hidden />}
               aria-label={t('download')}
               onClick={download}
             />
           </Tooltip>
         )}
       </div>
-      {showQr && (
+      {showQr && !qrFits && <Alert type="info" showIcon title={t('qrTooLong')} />}
+      {showQr && qrFits && (
         <div
           ref={qrRef}
           className="qr-panel-canvas"

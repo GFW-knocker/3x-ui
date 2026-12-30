@@ -13,11 +13,12 @@ import {
 import type { AllSetting } from '@/models/setting';
 import { onNumber } from '@/utils/onNumber';
 import { SettingListItem } from '@/components/ui';
-import { GoRegexInput } from '@/components/form';
+import { GoRegexInput, selectTagRender } from '@/components/form';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { catTabLabel } from './catTabLabel';
 import { sanitizePath, normalizePath } from './uriPath';
 import { remoteSourceBadge } from './subscriptionShared';
+import { ROUTING_DOMAIN_STRATEGIES } from '@/pages/xray/basics/constants';
 import SubJsonFinalMaskForm from './SubJsonFinalMaskForm';
 import './SubscriptionFormatsTab.css';
 
@@ -158,7 +159,11 @@ export default function SubscriptionFormatsTab({
       items={[
         {
           key: '1',
-          label: catTabLabel(<SettingOutlined />, t('pages.settings.panelSettings'), isMobile),
+          label: catTabLabel(
+            <SettingOutlined aria-hidden />,
+            t('pages.settings.panelSettings'),
+            isMobile,
+          ),
           children: (
             <div className="subscription-format-sections">
               {allSetting.subJsonEnable && (
@@ -167,7 +172,7 @@ export default function SubscriptionFormatsTab({
                   className="subscription-format-card"
                   title={
                     <span className="subscription-format-card-title">
-                      <FileTextOutlined />
+                      <FileTextOutlined aria-hidden />
                       {t('pages.settings.subJsonEnableTitle')}
                     </span>
                   }
@@ -243,6 +248,20 @@ export default function SubscriptionFormatsTab({
                   </SettingListItem>
                   <SettingListItem
                     paddings="small"
+                    title={t('pages.settings.subJsonDomainStrategy')}
+                    description={t('pages.settings.subJsonDomainStrategyDesc')}
+                  >
+                    <Select
+                      id="sub-json-domain-strategy"
+                      value={allSetting.subJsonDomainStrategy || 'AsIs'}
+                      disabled={allSetting.subJsonRoutingRules.trim() !== ''}
+                      style={{ width: '100%' }}
+                      onChange={(v) => updateSetting({ subJsonDomainStrategy: v })}
+                      options={ROUTING_DOMAIN_STRATEGIES.map((s) => ({ value: s, label: s }))}
+                    />
+                  </SettingListItem>
+                  <SettingListItem
+                    paddings="small"
                     title={t('pages.settings.subJsonDns')}
                     description={t('pages.settings.subJsonDnsDesc')}
                   >
@@ -261,7 +280,7 @@ export default function SubscriptionFormatsTab({
                   className="subscription-format-card"
                   title={
                     <span className="subscription-format-card-title">
-                      <NodeIndexOutlined />
+                      <NodeIndexOutlined aria-hidden />
                       {t('pages.settings.subClashEnableTitle')}
                     </span>
                   }
@@ -310,7 +329,7 @@ export default function SubscriptionFormatsTab({
                   >
                     <GoRegexInput
                       value={allSetting.subClashUserAgentRegex}
-                      placeholder="(?i)(clash|mihomo)"
+                      placeholder="(?i)(clash|mihomo|rabbit-hole)"
                       onChange={(value) => updateSetting({ subClashUserAgentRegex: value })}
                     />
                   </SettingListItem>
@@ -322,7 +341,7 @@ export default function SubscriptionFormatsTab({
         {
           key: '2',
           label: catTabLabel(
-            <RocketOutlined />,
+            <RocketOutlined aria-hidden />,
             t('pages.settings.subFormats.finalMask'),
             isMobile,
           ),
@@ -342,7 +361,7 @@ export default function SubscriptionFormatsTab({
         },
         {
           key: '3',
-          label: catTabLabel(<PartitionOutlined />, t('pages.settings.mux'), isMobile),
+          label: catTabLabel(<PartitionOutlined aria-hidden />, t('pages.settings.mux'), isMobile),
           children: (
             <>
               <SettingListItem
@@ -357,6 +376,7 @@ export default function SubscriptionFormatsTab({
                   <SettingListItem
                     paddings="small"
                     title={t('pages.settings.subFormats.concurrency')}
+                    description={t('pages.settings.subFormats.concurrencyHint')}
                   >
                     <InputNumber
                       value={muxObj.concurrency}
@@ -396,7 +416,7 @@ export default function SubscriptionFormatsTab({
         },
         {
           key: '4',
-          label: catTabLabel(<SendOutlined />, t('pages.settings.direct'), isMobile),
+          label: catTabLabel(<SendOutlined aria-hidden />, t('pages.settings.direct'), isMobile),
           children: (
             <>
               <SettingListItem
@@ -414,6 +434,7 @@ export default function SubscriptionFormatsTab({
                   <SettingListItem paddings="small" title={<>{t('pages.settings.direct')} IPs</>}>
                     <Select
                       mode="tags"
+                      tagRender={selectTagRender}
                       value={ruleValues('direct', 'ip')}
                       style={{ width: '100%' }}
                       onChange={(v) => setRuleValues('direct', 'ip', DEFAULT_DIRECT_RULES[1], v)}
@@ -430,6 +451,7 @@ export default function SubscriptionFormatsTab({
                   >
                     <Select
                       mode="tags"
+                      tagRender={selectTagRender}
                       value={ruleValues('direct', 'domain')}
                       style={{ width: '100%' }}
                       onChange={(v) =>
@@ -445,7 +467,7 @@ export default function SubscriptionFormatsTab({
         },
         {
           key: '5',
-          label: catTabLabel(<StopOutlined />, t('pages.settings.block'), isMobile),
+          label: catTabLabel(<StopOutlined aria-hidden />, t('pages.settings.block'), isMobile),
           children: (
             <>
               <SettingListItem
@@ -463,6 +485,7 @@ export default function SubscriptionFormatsTab({
                   <SettingListItem paddings="small" title={t('pages.xray.blockdomains')}>
                     <Select
                       mode="tags"
+                      tagRender={selectTagRender}
                       value={ruleValues('block', 'domain')}
                       style={{ width: '100%' }}
                       onChange={(v) => setRuleValues('block', 'domain', DEFAULT_BLOCK_RULES[0], v)}
@@ -472,6 +495,7 @@ export default function SubscriptionFormatsTab({
                   <SettingListItem paddings="small" title={t('pages.xray.blockips')}>
                     <Select
                       mode="tags"
+                      tagRender={selectTagRender}
                       value={ruleValues('block', 'ip')}
                       style={{ width: '100%' }}
                       onChange={(v) => setRuleValues('block', 'ip', BLOCK_IP_RULE, v)}

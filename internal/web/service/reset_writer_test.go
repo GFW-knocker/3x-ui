@@ -15,7 +15,7 @@ type blockingResetRuntime struct {
 	release chan struct{}
 }
 
-func (b *blockingResetRuntime) ResetAllTraffics(context.Context) error {
+func (b *blockingResetRuntime) ResetInboundTraffic(context.Context, *model.Inbound) error {
 	close(b.reached)
 	<-b.release
 	return nil
@@ -36,15 +36,16 @@ func TestResetAllTrafficsDoesNotBlockWriterOnNodeCall(t *testing.T) {
 	}
 	fake := &blockingResetRuntime{reached: make(chan struct{}), release: make(chan struct{})}
 	mgr.SetRuntimeOverride(node.Id, fake)
+	nodeInbound(t, node.Id, 46500, nil)
 
 	done := make(chan error, 1)
-	go func() { done <- (&InboundService{}).ResetAllTraffics() }()
+	go func() { _, err := (&InboundService{}).ResetAllTraffics(); done <- err }()
 
 	select {
 	case <-fake.reached:
 	case <-time.After(3 * time.Second):
 		close(fake.release)
-		t.Fatal("node ResetAllTraffics was never reached")
+		t.Fatal("the node was never asked to reset its inbound")
 	}
 
 	writerFree := make(chan error, 1)

@@ -2,29 +2,30 @@ package job
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/op/go-logging"
+	"gorm.io/gorm"
 
 	"github.com/GFW-knocker/3x-ui/v3/internal/database"
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/dbtest"
 	"github.com/GFW-knocker/3x-ui/v3/internal/database/model"
 	xuilogger "github.com/GFW-knocker/3x-ui/v3/internal/logger"
+	"github.com/GFW-knocker/3x-ui/v3/internal/xray"
 )
 
 // 3x-ui logger must be initialised once before any code path that can
 // log a warning. otherwise log.Warningf panics on a nil logger.
 var loggerInitOnce sync.Once
 
-// setupIntegrationDB wires a temp sqlite db and log folder so
-// updateInboundClientIps can run end to end. closes the db before
-// TempDir cleanup so windows doesn't complain about the file being in
-// use.
+// setupIntegrationDB closes its temporary SQLite database before directory cleanup.
 
 func setupIntegrationDB(t *testing.T) {
 	t.Helper()
@@ -37,6 +38,8 @@ func setupIntegrationDB(t *testing.T) {
 	logDir := t.TempDir()
 
 	t.Setenv("XUI_DB_FOLDER", dbDir)
+	t.Setenv("XUI_DB_TYPE", "sqlite")
+	t.Setenv("XUI_DB_DSN", "")
 	t.Setenv("XUI_LOG_FOLDER", logDir)
 
 	// updateInboundClientIps calls log.SetOutput on the package global,
@@ -53,7 +56,7 @@ func setupIntegrationDB(t *testing.T) {
 
 // enforceIpLimitForTest runs the same two steps processObserved does: select
 // inside the transaction, publish only once it would have committed.
-func (j *CheckClientIpJob) enforceIpLimitForTest(t *testing.T, row *model.InboundClientIps, inbound *model.Inbound, email string, limit int, live []IPWithTimestamp, observedAreLive bool) (banned bool, published []IPWithTimestamp) {
+func (j *CheckClientIpJob) enforceIpLimitForTest(t *testing.T, row *model.InboundClientIps, inbound *model.Inbound, email string, limit int, live []model.ClientIpEntry, observedAreLive bool) (banned bool, published []model.ClientIpEntry) {
 	t.Helper()
 	candidates, keptLive := j.updateInboundClientIps(database.GetDB(), row, inbound, email, limit, live, true, observedAreLive)
 	actionable := j.selectAdvancedSinceLastBan(email, candidates)
@@ -114,15 +117,15 @@ func seedLinkedInboundWithClient(t *testing.T, tag, email string, limitIp int) *
 }
 
 // seed an InboundClientIps row with the given blob.
-func seedClientIps(t *testing.T, email string, ips []IPWithTimestamp) *model.InboundClientIps {
+func seedClientIps(t *testing.T, email string, ips []model.ClientIpEntry) *model.InboundClientIps {
 	t.Helper()
-	blob, err := json.Marshal(ips)
+	blob, err := model.MarshalClientIpEntries(ips)
 	if err != nil {
 		t.Fatalf("marshal ips: %v", err)
 	}
 	row := &model.InboundClientIps{
 		ClientEmail: email,
-		Ips:         string(blob),
+		Ips:         blob,
 	}
 	if err := database.GetDB().Create(row).Error; err != nil {
 		t.Fatalf("seed InboundClientIps: %v", err)
@@ -131,7 +134,7 @@ func seedClientIps(t *testing.T, email string, ips []IPWithTimestamp) *model.Inb
 }
 
 // read the persisted blob and parse it back.
-func readClientIps(t *testing.T, email string) []IPWithTimestamp {
+func readClientIps(t *testing.T, email string) []model.ClientIpEntry {
 	t.Helper()
 	row := &model.InboundClientIps{}
 	if err := database.GetDB().Where("client_email = ?", email).First(row).Error; err != nil {
@@ -140,7 +143,7 @@ func readClientIps(t *testing.T, email string) []IPWithTimestamp {
 	if row.Ips == "" {
 		return nil
 	}
-	var out []IPWithTimestamp
+	var out []model.ClientIpEntry
 	if err := json.Unmarshal([]byte(row.Ips), &out); err != nil {
 		t.Fatalf("unmarshal Ips blob %q: %v", row.Ips, err)
 	}
@@ -148,7 +151,7 @@ func readClientIps(t *testing.T, email string) []IPWithTimestamp {
 }
 
 // make a lookup map so asserts don't depend on slice order.
-func ipSet(entries []IPWithTimestamp) map[string]int64 {
+func ipSet(entries []model.ClientIpEntry) map[string]int64 {
 	out := make(map[string]int64, len(entries))
 	for _, e := range entries {
 		out[e.IP] = e.Timestamp
@@ -197,7 +200,7 @@ func TestUpdateInboundClientIps_LiveIpNotBannedByStillFreshHistoricals(t *testin
 
 	now := time.Now().Unix()
 	// idle but still within the 30min staleness window.
-	row := seedClientIps(t, email, []IPWithTimestamp{
+	row := seedClientIps(t, email, []model.ClientIpEntry{
 		{IP: "10.0.0.1", Timestamp: now - 20*60},
 		{IP: "10.0.0.2", Timestamp: now - 15*60},
 		{IP: "10.0.0.3", Timestamp: now - 10*60},
@@ -205,13 +208,13 @@ func TestUpdateInboundClientIps_LiveIpNotBannedByStillFreshHistoricals(t *testin
 
 	j := NewCheckClientIpJob()
 	// the one that's actually connecting (user's 128.71.x.x).
-	live := []IPWithTimestamp{
+	live := []model.ClientIpEntry{
 		{IP: "128.71.1.1", Timestamp: now},
 	}
 
-	inbound, err := j.getInboundByEmail(email)
+	inbound, err := j.findInboundBySettingsFallback(email)
 	if err != nil {
-		t.Fatalf("getInboundByEmail: %v", err)
+		t.Fatalf("findInboundBySettingsFallback: %v", err)
 	}
 	banned, published := j.enforceIpLimitForTest(t, row, inbound, email, 3, live, false)
 
@@ -249,7 +252,7 @@ func TestUpdateInboundClientIps_ExcessLiveIpIsStillBanned(t *testing.T) {
 	seedInboundWithClient(t, "inbound-pr4091-abuse", email, 1)
 
 	now := time.Now().Unix()
-	row := seedClientIps(t, email, []IPWithTimestamp{
+	row := seedClientIps(t, email, []model.ClientIpEntry{
 		{IP: "10.1.0.1", Timestamp: now - 60}, // original connection
 	})
 
@@ -257,14 +260,14 @@ func TestUpdateInboundClientIps_ExcessLiveIpIsStillBanned(t *testing.T) {
 	// both live, limit=1. use distinct timestamps so sort-by-timestamp
 	// is deterministic: 10.1.0.1 is the original (older) and must get
 	// banned; 192.0.2.9 joined later and keeps the slot (last IP wins).
-	live := []IPWithTimestamp{
+	live := []model.ClientIpEntry{
 		{IP: "10.1.0.1", Timestamp: now - 5},
 		{IP: "192.0.2.9", Timestamp: now},
 	}
 
-	inbound, err := j.getInboundByEmail(email)
+	inbound, err := j.findInboundBySettingsFallback(email)
 	if err != nil {
-		t.Fatalf("getInboundByEmail: %v", err)
+		t.Fatalf("findInboundBySettingsFallback: %v", err)
 	}
 	banned, published := j.enforceIpLimitForTest(t, row, inbound, email, 1, live, false)
 
@@ -320,6 +323,67 @@ func TestProcessObserved_CollectsIpsWithoutLimit(t *testing.T) {
 	}
 }
 
+// #6722: collection-only runs keep the enforcing run's 30-minute window; the
+// old branch overwrote the blob, dropping IPs seen minutes earlier.
+func TestProcessObserved_CollectionOnlyKeepsRecentWindow(t *testing.T) {
+	setupIntegrationDB(t)
+
+	const email = "window-user"
+	seedInboundWithClient(t, "inbound-window", email, 0)
+	fiveMinAgo := time.Now().Unix() - 5*60
+	seedClientIps(t, email, []model.ClientIpEntry{{IP: "198.51.100.1", Timestamp: fiveMinAgo}})
+
+	observed := map[string]map[string]int64{
+		email: {"203.0.113.30": time.Now().Unix()},
+	}
+	NewCheckClientIpJob().processObserved(observed, false, true)
+
+	got := ipSet(readClientIps(t, email))
+	if _, ok := got["198.51.100.1"]; !ok {
+		t.Fatalf("collection-only run dropped the recent IP 198.51.100.1, got %v", got)
+	}
+	if _, ok := got["203.0.113.30"]; !ok {
+		t.Fatalf("collection-only run missed the observed IP 203.0.113.30, got %v", got)
+	}
+}
+
+// staticOnlineUsers pins the job's online-stats source so Run can be driven
+// end to end without a live xray core.
+type staticOnlineUsers []xray.OnlineUser
+
+func (s staticOnlineUsers) GetOnlineUsers() ([]xray.OnlineUser, bool, error) {
+	return s, true, nil
+}
+
+// With fail2ban disabled the scan neither records client IPs nor bans anyone.
+func TestRun_DoesNotRecordIpsWhenFail2banDisabled(t *testing.T) {
+	setupIntegrationDB(t)
+	t.Setenv("XUI_ENABLE_FAIL2BAN", "false")
+	fakeFail2BanClient(t)
+
+	const email = "untracked-user"
+	seedLinkedInboundWithClient(t, "inbound-untracked", email, 1)
+
+	j := NewCheckClientIpJob()
+	j.onlineUsers = staticOnlineUsers{{Email: email, IPs: []xray.OnlineIP{
+		{IP: "203.0.113.20"}, {IP: "203.0.113.21"},
+	}}}
+	j.Run()
+	j.Run()
+
+	var rows int64
+	if err := database.GetDB().Model(&model.InboundClientIps{}).Where("client_email = ?", email).Count(&rows).Error; err != nil {
+		t.Fatalf("count InboundClientIps: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("expected no recorded IPs with fail2ban disabled, got %d rows", rows)
+	}
+	if info, err := os.Stat(readIpLimitLogPath()); err == nil && info.Size() > 0 {
+		body, _ := os.ReadFile(readIpLimitLogPath())
+		t.Fatalf("3xipl.log must stay empty with fail2ban disabled, got:\n%s", body)
+	}
+}
+
 // #4963: an observed IP for a renamed/deleted client (its email no longer maps
 // to any inbound) must not create or resurrect an inbound_client_ips row, and
 // must drop any orphan left behind — instead of erroring every run.
@@ -329,7 +393,7 @@ func TestProcessObserved_StaleEmailIsSkippedAndOrphanDropped(t *testing.T) {
 	const staleEmail = "renamed-away"
 	// No inbound references staleEmail. Pre-seed an orphan tracking row to
 	// confirm the job removes it rather than leaving it to error forever.
-	seedClientIps(t, staleEmail, []IPWithTimestamp{{IP: "203.0.113.5", Timestamp: time.Now().Unix()}})
+	seedClientIps(t, staleEmail, []model.ClientIpEntry{{IP: "203.0.113.5", Timestamp: time.Now().Unix()}})
 
 	observed := map[string]map[string]int64{
 		staleEmail: {"203.0.113.5": time.Now().Unix()},
@@ -343,6 +407,364 @@ func TestProcessObserved_StaleEmailIsSkippedAndOrphanDropped(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("stale-email orphan row should be deleted, got %d row(s)", count)
 	}
+}
+
+func TestProcessObservedCachesStaleEmailMissAndSkipsRepeatedSettingsLikeScans(t *testing.T) {
+	setupIntegrationDB(t)
+	checkCachesStaleEmailMiss(t)
+}
+
+func checkCachesStaleEmailMiss(t *testing.T) {
+	t.Helper()
+	db := database.GetDB()
+	inbound := seedLinkedInboundWithClient(t, "live-inbound", "live@example.com", 0)
+	const staleEmail = "stale@example.com"
+	const ip = "203.0.113.1"
+	now := time.Now().Unix()
+	seedClientIps(t, staleEmail, []model.ClientIpEntry{{IP: ip, Timestamp: now}})
+	likeCount := 0
+	watchInboundSettingsLike(t, func(*gorm.DB) { likeCount++ })
+	deleteCount := 0
+	const hook = "test:count_ip_deletes"
+	if err := db.Callback().Delete().After("gorm:delete").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "inbound_client_ips" {
+			deleteCount++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Callback().Delete().Remove(hook) })
+
+	job := NewCheckClientIpJob()
+	observed := map[string]map[string]int64{staleEmail: {ip: now}}
+	for tick := range 3 {
+		job.processObserved(observed, false, true)
+		var count int64
+		if err := db.Model(&model.InboundClientIps{}).Where("client_email = ?", staleEmail).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("tick %d left %d orphan rows: %v", tick+1, count, err)
+		}
+	}
+	if likeCount != 1 || deleteCount != 1 {
+		t.Fatalf("three ticks triggered %d settings scans and %d deletes, want one of each", likeCount, deleteCount)
+	}
+
+	if err := db.Model(inbound).Update("remark", "unrelated edit").Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		job.processObserved(observed, false, true)
+	}
+	if likeCount != 2 || deleteCount != 1 {
+		t.Fatalf("three ticks after an unrelated edit: %d total settings scans and %d total deletes, want 2 and 1", likeCount, deleteCount)
+	}
+	t.Log("settings LIKE queries across three unchanged ticks: 1; across three ticks after one unrelated edit: 1")
+
+	client := model.ClientRecord{Email: staleEmail, Enable: true}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.ClientInbound{ClientId: client.Id, InboundId: inbound.Id}).Error; err != nil {
+		t.Fatal(err)
+	}
+	job.processObserved(observed, false, true)
+	if got := ipSet(readClientIps(t, staleEmail)); got[ip] != now || likeCount != 2 {
+		t.Fatalf("recreated client: IPs %v, settings scans %d", got, likeCount)
+	}
+}
+
+func TestProcessObservedAbortsTickOnLoadInboundsErrorWithoutLikeStorm(t *testing.T) {
+	setupIntegrationDB(t)
+	db := database.GetDB()
+	const email = "live@example.com"
+	seedLinkedInboundWithClient(t, "live-inbound", email, 0)
+	likeCount := 0
+	watchInboundSettingsLike(t, func(*gorm.DB) { likeCount++ })
+	lookupErr := errors.New("injected membership read failure")
+	const hook = "test:fail_membership_lookup"
+	row := db.Callback().Row()
+	fail := true
+	if err := row.Before("gorm:row").Register(hook, func(tx *gorm.DB) {
+		if fail && tx.Statement.Table == "client_inbounds" {
+			_ = tx.AddError(lookupErr)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = row.Remove(hook) })
+
+	now := time.Now().Unix()
+	job := NewCheckClientIpJob()
+	observed := map[string]map[string]int64{
+		email:               {"203.0.113.1": now},
+		"stale@example.com": {"203.0.113.2": now},
+	}
+	if job.processObserved(observed, false, true) {
+		t.Fatal("aborted tick reported a ban")
+	}
+	var count int64
+	if err := db.Model(&model.InboundClientIps{}).Count(&count).Error; err != nil || count != 0 || likeCount != 0 {
+		t.Fatalf("failed lookup caused %d IP writes and %d settings scans: %v", count, likeCount, err)
+	}
+	fail = false
+	job.processObserved(observed, false, true)
+	if got := ipSet(readClientIps(t, email)); got["203.0.113.1"] != now || likeCount != 1 {
+		t.Fatalf("recovered membership tracked %v with %d settings queries", got, likeCount)
+	}
+}
+
+func TestProcessObservedAbortsTickOnInboundRowQueryError(t *testing.T) {
+	setupIntegrationDB(t)
+	checkAbortsTickOnInboundRowQueryError(t)
+}
+
+func checkAbortsTickOnInboundRowQueryError(t *testing.T) {
+	t.Helper()
+	db := database.GetDB()
+	const email = "inbound-row-error@example.test"
+	seedLinkedInboundWithClient(t, "inbound-row-error", email, 0)
+	now := time.Now().Unix()
+	job := NewCheckClientIpJob()
+	observed := map[string]map[string]int64{
+		email:               {"203.0.113.1": now},
+		"stale@example.com": {"203.0.113.2": now},
+	}
+	scans := 0
+	watchInboundSettingsLike(t, func(*gorm.DB) { scans++ })
+	fail := true
+	reads := 0
+	query := db.Callback().Query()
+	const hook = "test:fail_inbound_row_lookup"
+	if err := query.Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "inbounds" && len(tx.Statement.Selects) == 0 {
+			reads++
+			if fail {
+				_ = tx.AddError(errors.New("injected failed inbound row read"))
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = query.Remove(hook) })
+	if job.processObserved(observed, false, true) {
+		t.Fatal("aborted tick reported a ban")
+	}
+	var count int64
+	if err := db.Model(&model.InboundClientIps{}).Count(&count).Error; err != nil || count != 0 || reads != 1 || scans != 0 {
+		t.Fatalf("failed inbound read: %d IP rows, %d inbound reads, %d settings scans: %v", count, reads, scans, err)
+	}
+	fail = false
+	job.processObserved(observed, false, true)
+	if got := ipSet(readClientIps(t, email)); got["203.0.113.1"] != now || scans != 1 {
+		t.Fatalf("recovered inbound read tracked %v with %d settings queries", got, scans)
+	}
+}
+
+func TestProcessObservedInvalidatesLegacyMissOnInboundRevision(t *testing.T) {
+	setupIntegrationDB(t)
+	checkLegacyMissOnInboundRevision(t)
+}
+
+func checkLegacyMissOnInboundRevision(t *testing.T) {
+	t.Helper()
+	db := database.GetDB()
+	for _, change := range []string{"insert", "update"} {
+		t.Run(change, func(t *testing.T) {
+			email := change + "-legacy@example.test"
+			inbound := seedInboundOnlyWithClient(t, change+"-legacy", "original-"+email, 0)
+			if change == "insert" {
+				if err := db.Delete(inbound).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now().Unix()
+			const ip = "203.0.113.1"
+			observed := map[string]map[string]int64{email: {ip: now}}
+			job := NewCheckClientIpJob()
+			scans := 0
+			watchInboundSettingsLike(t, func(*gorm.DB) { scans++ })
+			job.processObserved(observed, false, true)
+			job.processObserved(observed, false, true)
+			if scans != 1 {
+				t.Fatalf("unchanged miss triggered %d scans, want one", scans)
+			}
+			if change == "insert" {
+				seedInboundOnlyWithClient(t, change+"-new-legacy", email, 0)
+			} else {
+				settings := strings.Replace(inbound.Settings, "original-"+email, email, 1)
+				if err := db.Model(inbound).Update("settings", settings).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			job.processObserved(observed, false, true)
+			if got := ipSet(readClientIps(t, email)); got[ip] != now || scans != 2 {
+				t.Fatalf("changed inbound tracked %v with %d scans, want %s and two scans", got, scans, ip)
+			}
+		})
+	}
+}
+
+func TestProcessObservedRevalidatesBeforeDeletingNewIPRow(t *testing.T) {
+	setupIntegrationDB(t)
+	checkRevalidatesBeforeDeletingNewIPRow(t)
+}
+
+func checkRevalidatesBeforeDeletingNewIPRow(t *testing.T) {
+	t.Helper()
+	db := database.GetDB()
+	const email = "unknown-new-ip@example.test"
+	const live = "linked-during-failure@example.test"
+	const legacy = "zzz-legacy-during-failure@example.test"
+	seedLinkedInboundWithClient(t, "linked-during-failure", live, 0)
+	seedInboundOnlyWithClient(t, "legacy-during-failure", legacy, 0)
+	now := time.Now().Unix()
+	job := NewCheckClientIpJob()
+	observed := map[string]map[string]int64{email: {"203.0.113.2": now}}
+	job.processObserved(observed, false, true)
+	original := seedClientIps(t, email, []model.ClientIpEntry{{IP: "203.0.113.2", Timestamp: now - 1}})
+	observed[live] = map[string]int64{"203.0.113.3": now}
+	observed[legacy] = map[string]int64{"203.0.113.4": now}
+	fail := true
+	scans := 0
+	watchInboundSettingsLike(t, func(tx *gorm.DB) {
+		scans++
+		if fail && len(tx.Statement.Vars) == 1 && tx.Statement.Vars[0] == `%"`+email+"%" {
+			_ = tx.AddError(errors.New("injected failed inbound settings read"))
+		}
+	})
+	job.processObserved(observed, false, true)
+	var existing model.InboundClientIps
+	if err := db.Where("client_email = ?", email).First(&existing).Error; err != nil || existing.Ips != original.Ips {
+		t.Fatalf("failed lookup changed existing IP data: %q, want %q: %v", existing.Ips, original.Ips, err)
+	}
+	if got := readClientIps(t, live); len(got) != 1 || got[0] != (model.ClientIpEntry{IP: "203.0.113.3", Timestamp: now}) {
+		t.Fatalf("linked client was not tracked in the failed tick: %v", got)
+	}
+	if got := readClientIps(t, legacy); len(got) != 1 || got[0] != (model.ClientIpEntry{IP: "203.0.113.4", Timestamp: now}) {
+		t.Fatalf("legacy client after failed lookup was not tracked: %v", got)
+	}
+	if scans != 2 {
+		t.Fatalf("failed tick ran %d settings queries, want two", scans)
+	}
+	if _, cached := job.missingInbounds[email]; cached {
+		t.Fatal("failed lookup left a negative cache entry")
+	}
+
+	fail = false
+	job.processObserved(observed, false, true)
+	var count int64
+	if err := db.Model(&model.InboundClientIps{}).Where("client_email = ?", email).Count(&count).Error; err != nil || count != 0 || scans != 4 {
+		t.Fatalf("successful revalidation left %d orphan rows after %d queries: %v", count, scans, err)
+	}
+	if got := ipSet(readClientIps(t, live)); got["203.0.113.3"] != now {
+		t.Fatalf("linked client failed to recover: %v", got)
+	}
+}
+
+func TestProcessObservedRetriesAfterInboundRevisionReadError(t *testing.T) {
+	setupIntegrationDB(t)
+	checkRetriesAfterInboundRevisionReadError(t)
+}
+
+func checkRetriesAfterInboundRevisionReadError(t *testing.T) {
+	t.Helper()
+	db := database.GetDB()
+	const stale = "missing-revision@example.test"
+	const live = "live-revision@example.test"
+	seedLinkedInboundWithClient(t, "live-revision", live, 0)
+	inbound := seedInboundOnlyWithClient(t, "legacy-revision", "original-"+stale, 0)
+	now := time.Now().Unix()
+	job := NewCheckClientIpJob()
+	observed := map[string]map[string]int64{stale: {"203.0.113.1": now}}
+	job.processObserved(observed, false, true)
+	observed[live] = map[string]int64{"203.0.113.2": now}
+	settings := strings.Replace(inbound.Settings, "original-"+stale, stale, 1)
+	if err := db.Model(inbound).Update("settings", settings).Error; err != nil {
+		t.Fatal(err)
+	}
+	scans := 0
+	watchInboundSettingsLike(t, func(*gorm.DB) { scans++ })
+
+	fail := true
+	reads := 0
+	query := db.Callback().Query()
+	const hook = "test:fail_inbound_revision_read"
+	if err := query.After("gorm:query").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "inbounds" && len(tx.Statement.Selects) == 2 &&
+			tx.Statement.Selects[0] == "id" && tx.Statement.Selects[1] == "snapshot_revision" {
+			reads++
+			if fail {
+				_ = tx.AddError(errors.New("injected failed inbound revision read"))
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = query.Remove(hook) })
+	job.processObserved(observed, false, true)
+	if got := ipSet(readClientIps(t, live)); got["203.0.113.2"] != now {
+		t.Fatalf("linked client was not tracked after failed revision read: %v", got)
+	}
+	if got := ipSet(readClientIps(t, stale)); got["203.0.113.1"] != now || reads != 1 || scans != 1 {
+		t.Fatalf("legacy client tracked %v after %d revision reads and %d fallback scans", got, reads, scans)
+	}
+
+	observed = map[string]map[string]int64{"still-missing@example.test": {"203.0.113.3": now}}
+	for range 2 {
+		job.processObserved(observed, false, true)
+	}
+	if scans != 3 || len(job.missingInbounds) != 0 || len(job.missingInboundRevisions) != 0 {
+		t.Fatalf("failed revision reads must bypass and clear cache: %d scans, %d misses, %d revisions",
+			scans, len(job.missingInbounds), len(job.missingInboundRevisions))
+	}
+	fail = false
+	for range 2 {
+		job.processObserved(observed, false, true)
+	}
+	if scans != 4 || reads != 5 {
+		t.Fatalf("recovery should cache the confirmed miss: %d revision reads, %d scans", reads, scans)
+	}
+}
+
+func TestProcessObservedExpiresAndResetsMissCache(t *testing.T) {
+	setupIntegrationDB(t)
+	const email = "stale-lifecycle@example.test"
+	now := time.Now().Unix()
+	job := NewCheckClientIpJob()
+	observed := map[string]map[string]int64{email: {"203.0.113.1": now}}
+	scans := 0
+	watchInboundSettingsLike(t, func(*gorm.DB) { scans++ })
+	job.processObserved(observed, false, true)
+	job.missingInbounds[email] = now - ipPruneIntervalSeconds
+	job.processObserved(observed, false, true)
+	if scans != 2 {
+		t.Fatalf("after cache expiration: got %d scans, want two", scans)
+	}
+
+	generation := database.ConnectionGeneration()
+	setupIntegrationDB(t)
+	if database.ConnectionGeneration() == generation {
+		t.Fatal("opening a new database did not advance connection generation")
+	}
+	watchInboundSettingsLike(t, func(*gorm.DB) { scans++ })
+	job.processObserved(observed, false, true)
+	job.processObserved(observed, false, true)
+	if scans != 3 {
+		t.Fatalf("after database switch: got %d scans, want three", scans)
+	}
+}
+
+func watchInboundSettingsLike(t *testing.T, observe func(*gorm.DB)) {
+	t.Helper()
+	query := database.GetDB().Callback().Query()
+	const hook = "test:watch_settings_like"
+	if err := query.After("gorm:query").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "inbounds" && strings.Contains(tx.Statement.SQL.String(), "settings LIKE") {
+			observe(tx)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = query.Remove(hook) })
 }
 
 // readIpLimitLogPath reads the 3xipl.log path the same way the job
@@ -369,56 +791,173 @@ func contains(haystack, needle string) bool {
 // the exact clients/client_inbounds relation must win over the substring scan,
 // so a client is resolved to its own inbound even when another inbound holds a
 // superstring email.
-func TestGetInboundByEmailUsesClientInboundLink(t *testing.T) {
+func TestLoadInboundsByEmailsUsesClientInboundLink(t *testing.T) {
 	setupIntegrationDB(t)
 
 	want := seedLinkedInboundWithClient(t, "linked-inbound", "exact@example.com", 1)
 	seedInboundOnlyWithClient(t, "other-inbound", "not-exact@example.com", 1)
 
-	got, err := (&CheckClientIpJob{}).getInboundByEmail("exact@example.com")
+	inbounds, err := (&CheckClientIpJob{}).loadInboundsByEmails([]string{"exact@example.com"})
 	if err != nil {
-		t.Fatalf("getInboundByEmail returned error: %v", err)
+		t.Fatalf("loadInboundsByEmails returned error: %v", err)
 	}
-	if got.Id != want.Id {
-		t.Fatalf("getInboundByEmail returned inbound %d, want %d", got.Id, want.Id)
+	if got := inbounds["exact@example.com"]; got == nil || got.Id != want.Id {
+		t.Fatalf("loadInboundsByEmails returned inbound %v, want %d", got, want.Id)
 	}
 }
 
 // the substring fallback must still verify the exact email inside settings, so
 // "ann@example.com" does not match an inbound holding "joann@example.com".
-func TestGetInboundByEmailRejectsSubstringFallbackMatch(t *testing.T) {
+func TestFindInboundBySettingsFallbackRejectsSubstringFallbackMatch(t *testing.T) {
 	setupIntegrationDB(t)
 
 	seedInboundOnlyWithClient(t, "substring-only", "joann@example.com", 1)
 
-	if got, err := (&CheckClientIpJob{}).getInboundByEmail("ann@example.com"); err == nil {
+	if got, err := (&CheckClientIpJob{}).findInboundBySettingsFallback("ann@example.com"); err == nil {
 		t.Fatalf("substring email matched inbound %d; want no exact match", got.Id)
 	}
 }
 
-// hasLimitIp gates every 10s scan on the normalized clients table: a bare
-// "limitIp":0 in settings JSON (which the old LIKE scan matched and parsed)
-// must not enable enforcement, while a single clients.limit_ip > 0 row must.
+func TestFindInboundBySettingsFallbackEscapesLikeWildcardsAndQuotes(t *testing.T) {
+	setupIntegrationDB(t)
+	checkSettingsFallbackPattern(t)
+}
+
+func checkSettingsFallbackPattern(t *testing.T) {
+	t.Helper()
+	ann := seedInboundOnlyWithClient(t, "ann", "ann@example.com", 0)
+	seedInboundOnlyWithClient(t, "joann", "joann@example.com", 0)
+	literal := seedInboundOnlyWithClient(t, "literal", "a_b%c@example.com", 0)
+	job := NewCheckClientIpJob()
+	if got, err := job.findInboundBySettingsFallback("aXbZc@example.com"); !errors.Is(err, gorm.ErrRecordNotFound) || got != nil {
+		t.Fatalf("nonexistent email resolved to %v, err %v", got, err)
+	}
+	seedInboundOnlyWithClient(t, "wildcard-decoy", "aXbZc@example.com", 0)
+	queries := 0
+	watchInboundSettingsLike(t, func(tx *gorm.DB) {
+		queries++
+		if !strings.Contains(tx.Statement.SQL.String(), `ESCAPE '\'`) || tx.RowsAffected != 1 {
+			t.Errorf("fallback candidate query matched %d rows: %s", tx.RowsAffected, tx.Statement.SQL.String())
+		}
+	})
+	for _, target := range []struct {
+		email string
+		id    int
+	}{{"ann@example.com", ann.Id}, {"a_b%c@example.com", literal.Id}} {
+		got, err := job.findInboundBySettingsFallback(target.email)
+		if err != nil || got == nil || got.Id != target.id {
+			t.Fatalf("lookup for %q resolved to %v, err %v, want inbound %d", target.email, got, err, target.id)
+		}
+	}
+	if queries != 2 {
+		t.Fatalf("settings queries = %d, want 2", queries)
+	}
+}
+
+func TestProcessObservedTracksLegacyEmailStartingWithQuote(t *testing.T) {
+	setupIntegrationDB(t)
+	checkLegacyEmailStartingWithQuote(t)
+}
+
+func checkLegacyEmailStartingWithQuote(t *testing.T) {
+	t.Helper()
+	const email = `"legacy@example.test`
+	seedInboundOnlyWithClient(t, "quote-decoy", "legacy@example.test", 0)
+	want := seedInboundOnlyWithClient(t, "quote-legacy", email, 0)
+	job := NewCheckClientIpJob()
+	got, err := job.findInboundBySettingsFallback(email)
+	if err != nil || got == nil || got.Id != want.Id {
+		t.Errorf("quoted email resolved to %v: %v, want inbound %d", got, err, want.Id)
+	}
+
+	const ip = "203.0.113.1"
+	now := time.Now().Unix()
+	row := seedClientIps(t, email, []model.ClientIpEntry{{IP: ip, Timestamp: now - 1}})
+	job.processObserved(map[string]map[string]int64{email: {ip: now}}, false, true)
+	var stored model.InboundClientIps
+	if err := database.GetDB().First(&stored, row.Id).Error; err != nil {
+		t.Fatalf("read original tracking row: %v", err)
+	}
+	if got := readClientIps(t, email); len(got) != 1 || got[0] != (model.ClientIpEntry{IP: ip, Timestamp: now}) {
+		t.Fatalf("unexpected IP data for quoted email: %v", got)
+	}
+	if _, cached := job.missingInbounds[email]; cached {
+		t.Fatal("quoted email was recorded as missing")
+	}
+}
+
+func TestFindInboundBySettingsFallbackTruncatesLongUTF8Probe(t *testing.T) {
+	setupIntegrationDB(t)
+	checkLongUTF8Fallback(t)
+}
+
+func checkLongUTF8Fallback(t *testing.T) {
+	t.Helper()
+	prefix := strings.Repeat("x", 63)
+	email := prefix + "é@example.test"
+	seedInboundOnlyWithClient(t, "utf8-decoy", prefix+"ê@example.test", 0)
+	want := seedInboundOnlyWithClient(t, "utf8-match", email, 0)
+	queries := 0
+	watchInboundSettingsLike(t, func(tx *gorm.DB) {
+		queries++
+		if len(tx.Statement.Vars) != 1 || tx.Statement.Vars[0] != `%"`+prefix+"%" || tx.RowsAffected != 2 {
+			t.Errorf("unexpected bounded probe: %v returned %d rows", tx.Statement.Vars, tx.RowsAffected)
+		}
+	})
+	got, err := NewCheckClientIpJob().findInboundBySettingsFallback(email)
+	if err != nil || got == nil || got.Id != want.Id || queries != 1 {
+		t.Fatalf("long email got %v after %d queries: %v, want inbound %d", got, queries, err, want.Id)
+	}
+}
+
 func TestHasLimitIp_ProbesClientRecords(t *testing.T) {
 	setupIntegrationDB(t)
-	j := &CheckClientIpJob{}
+	checkLimitIpProbe(t)
+}
 
-	if j.hasLimitIp() {
-		t.Fatal("hasLimitIp = true on an empty database")
+func checkLimitIpProbe(t *testing.T) {
+	t.Helper()
+	j := &CheckClientIpJob{}
+	db := database.GetDB()
+
+	expect := func(state string, want bool) {
+		t.Helper()
+		if got := j.hasLimitIp(); got != want {
+			t.Fatalf("%s: hasLimitIp = %t, want %t", state, got, want)
+		}
 	}
+	expect("empty clients table", false)
 
 	seedLinkedInboundWithClient(t, "no-limit", "nolimit@example.com", 0)
-	if j.hasLimitIp() {
-		t.Fatal("hasLimitIp = true with only limit_ip=0 clients")
-	}
+	expect("only zero limits", false)
 
-	limited := &model.ClientRecord{Email: "limited@example.com", LimitIP: 2}
-	if err := database.GetDB().Create(limited).Error; err != nil {
-		t.Fatalf("seed limited client: %v", err)
+	const email = "disabled@example.com"
+	if err := db.Model(&model.ClientRecord{}).Create(map[string]any{
+		"email": email, "limit_ip": -1, "enable": false,
+	}).Error; err != nil {
+		t.Fatalf("seed disabled client: %v", err)
 	}
-	if !j.hasLimitIp() {
-		t.Fatal("hasLimitIp = false with a limit_ip=2 client present")
+	expect("zero and negative limits", false)
+
+	setLimit := func(limit any) {
+		t.Helper()
+		if err := db.Model(&model.ClientRecord{}).Where("email = ?", email).Update("limit_ip", limit).Error; err != nil {
+			t.Fatalf("set limit to %v: %v", limit, err)
+		}
 	}
+	setLimit(nil)
+	expect("NULL and zero limits", false)
+	setLimit(2)
+	expect("positive limit for a disabled, unattached client", true)
+	setLimit(0)
+	expect("last positive limit removed", false)
+	setLimit(2)
+	expect("positive limit restored", true)
+
+	if err := database.CloseDB(); err != nil {
+		t.Fatal(err)
+	}
+	expect("database read error after a positive result", false)
 }
 
 // The mirror of TestUpdateInboundClientIps_ExcessLiveIpIsStillBanned: with the
@@ -431,21 +970,21 @@ func TestUpdateInboundClientIps_AllowlistedIpIsNeitherCountedNorBanned(t *testin
 	seedInboundWithClient(t, "inbound-issue5378", email, 1)
 
 	now := time.Now().Unix()
-	row := seedClientIps(t, email, []IPWithTimestamp{
+	row := seedClientIps(t, email, []model.ClientIpEntry{
 		{IP: "203.0.113.10", Timestamp: now - 60},
 	})
 
 	j := NewCheckClientIpJob()
 	j.allowlist = parseIpLimitAllowlist("203.0.113.0/24")
 
-	live := []IPWithTimestamp{
+	live := []model.ClientIpEntry{
 		{IP: "203.0.113.10", Timestamp: now - 5},
 		{IP: "192.0.2.9", Timestamp: now},
 	}
 
-	inbound, err := j.getInboundByEmail(email)
+	inbound, err := j.findInboundBySettingsFallback(email)
 	if err != nil {
-		t.Fatalf("getInboundByEmail: %v", err)
+		t.Fatalf("findInboundBySettingsFallback: %v", err)
 	}
 	banned, published := j.enforceIpLimitForTest(t, row, inbound, email, 1, live, false)
 

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Dropdown, Tag, Tooltip } from 'antd';
+import { Button, Dropdown, Space, Switch, Tag, Tooltip } from 'antd';
+import OutboundAvailabilityTag from './OutboundAvailabilityTag';
 import {
   RetweetOutlined,
   MoreOutlined,
@@ -16,6 +17,7 @@ import {
 
 import { SizeFormatter } from '@/utils';
 import { activateOnKey } from '@/utils/a11y';
+import { isOutboundDisabled } from '@/lib/xray/outbound-availability';
 import { OutboundProtocols as Protocols } from '@/schemas/primitives';
 import type {
   OutboundTestMode,
@@ -50,11 +52,12 @@ interface OutboundCardListProps {
   rows: OutboundRow[];
   testMode: OutboundTestMode;
   outboundsTraffic: OutboundTrafficRow[];
-  outboundTestStates: Record<number, OutboundTestState>;
+  outboundTestStates: Record<string, OutboundTestState>;
   setFirst: (idx: number) => void;
   openEdit: (idx: number) => void;
   onResetTraffic: (tag: string) => void;
   confirmDelete: (idx: number) => void;
+  toggleOutbound: (idx: number, enabled: boolean) => void;
   onTest: (index: number, mode: string) => void;
 }
 
@@ -67,6 +70,7 @@ export default function OutboundCardList({
   openEdit,
   onResetTraffic,
   confirmDelete,
+  toggleOutbound,
   onTest,
 }: OutboundCardListProps) {
   const { t, i18n } = useTranslation();
@@ -76,10 +80,10 @@ export default function OutboundCardList({
     setShowEgressIp((prev) => ({ ...prev, [key]: visible }));
   };
 
-  const renderEgress = (testKey: number, rowKey: string) => {
+  const renderEgress = (testKey: string) => {
     const result = testResult(outboundTestStates, testKey);
     const egress = result?.egress;
-    const isEgressVisible = !!showEgressIp[rowKey];
+    const isEgressVisible = !!showEgressIp[testKey];
     const flag = countryFlag(egress?.country);
     const name = countryName(egress?.country, i18n.language);
     const addresses = [
@@ -102,8 +106,8 @@ export default function OutboundCardList({
                 role="button"
                 tabIndex={0}
                 aria-label={t('pages.index.toggleIpVisibility')}
-                onClick={() => setCardEgressVisible(rowKey, false)}
-                onKeyDown={activateOnKey(() => setCardEgressVisible(rowKey, false))}
+                onClick={() => setCardEgressVisible(testKey, false)}
+                onKeyDown={activateOnKey(() => setCardEgressVisible(testKey, false))}
               />
             ) : (
               <EyeInvisibleOutlined
@@ -111,8 +115,8 @@ export default function OutboundCardList({
                 role="button"
                 tabIndex={0}
                 aria-label={t('pages.index.toggleIpVisibility')}
-                onClick={() => setCardEgressVisible(rowKey, true)}
-                onKeyDown={activateOnKey(() => setCardEgressVisible(rowKey, true))}
+                onClick={() => setCardEgressVisible(testKey, true)}
+                onKeyDown={activateOnKey(() => setCardEgressVisible(testKey, true))}
               />
             )}
           </Tooltip>
@@ -149,7 +153,10 @@ export default function OutboundCardList({
   return (
     <>
       {rows.map((record, index) => (
-        <div key={record.key} className="outbound-card">
+        <div
+          key={record.key}
+          className={`outbound-card${record.lostVia !== undefined ? ' outbound-lost' : ''}`}
+        >
           <div className="card-head">
             <div className="card-identity">
               <span className="card-num">{index + 1}</span>
@@ -165,57 +172,72 @@ export default function OutboundCardList({
                   )}
                 </>
               )}
+              <OutboundAvailabilityTag row={record} />
             </div>
-            <Dropdown
-              trigger={['click']}
-              menu={{
-                items: [
-                  ...(index > 0
-                    ? [
-                        {
-                          key: 'top',
-                          label: (
-                            <>
-                              <VerticalAlignTopOutlined /> {t('pages.xray.outbound.moveToTop')}
-                            </>
-                          ),
-                          onClick: () => setFirst(index),
-                        },
-                      ]
-                    : []),
-                  {
-                    key: 'edit',
-                    label: (
-                      <>
-                        <EditOutlined /> {t('edit')}
-                      </>
-                    ),
-                    onClick: () => openEdit(index),
-                  },
-                  {
-                    key: 'reset',
-                    label: (
-                      <>
-                        <RetweetOutlined /> {t('pages.inbounds.resetTraffic')}
-                      </>
-                    ),
-                    onClick: () => onResetTraffic(record.tag || ''),
-                  },
-                  {
-                    key: 'del',
-                    danger: true,
-                    label: (
-                      <>
-                        <DeleteOutlined /> {t('delete')}
-                      </>
-                    ),
-                    onClick: () => confirmDelete(index),
-                  },
-                ],
-              }}
-            >
-              <Button shape="circle" size="small" icon={<MoreOutlined />} aria-label={t('more')} />
-            </Dropdown>
+            <Space size={8}>
+              <Switch
+                size="small"
+                aria-label={`${t('enable')} ${record.tag ?? ''}`.trim()}
+                checked={!isOutboundDisabled(record)}
+                onChange={(checked) => toggleOutbound(index, checked)}
+              />
+              <Dropdown
+                trigger={['click']}
+                menu={{
+                  items: [
+                    ...(index > 0
+                      ? [
+                          {
+                            key: 'top',
+                            label: (
+                              <>
+                                <VerticalAlignTopOutlined aria-hidden />{' '}
+                                {t('pages.xray.outbound.moveToTop')}
+                              </>
+                            ),
+                            onClick: () => setFirst(index),
+                          },
+                        ]
+                      : []),
+                    {
+                      key: 'edit',
+                      label: (
+                        <>
+                          <EditOutlined aria-hidden /> {t('edit')}
+                        </>
+                      ),
+                      onClick: () => openEdit(index),
+                    },
+                    {
+                      key: 'reset',
+                      label: (
+                        <>
+                          <RetweetOutlined aria-hidden /> {t('pages.inbounds.resetTraffic')}
+                        </>
+                      ),
+                      onClick: () => onResetTraffic(record.tag || ''),
+                    },
+                    {
+                      key: 'del',
+                      danger: true,
+                      label: (
+                        <>
+                          <DeleteOutlined aria-hidden /> {t('delete')}
+                        </>
+                      ),
+                      onClick: () => confirmDelete(index),
+                    },
+                  ],
+                }}
+              >
+                <Button
+                  shape="circle"
+                  size="small"
+                  icon={<MoreOutlined aria-hidden />}
+                  aria-label={t('more')}
+                />
+              </Dropdown>
+            </Space>
           </div>
           {outboundAddresses(record).length > 0 && (
             <div className="address-list">
@@ -226,7 +248,7 @@ export default function OutboundCardList({
               ))}
             </div>
           )}
-          {renderEgress(record.key, String(record.key))}
+          {renderEgress(record.testKey)}
           <div className="card-foot">
             <span className="traffic-up">
               ↑ {SizeFormatter.sizeFormat(trafficFor(outboundsTraffic, record).up)}
@@ -236,18 +258,18 @@ export default function OutboundCardList({
               ↓ {SizeFormatter.sizeFormat(trafficFor(outboundsTraffic, record).down)}
             </span>
             <span className="card-test">
-              {testResult(outboundTestStates, record.key) ? (
-                <TestResultPopover result={testResult(outboundTestStates, record.key)!} />
-              ) : isTesting(outboundTestStates, record.key) ? (
-                <LoadingOutlined />
+              {record.lostVia === undefined && testResult(outboundTestStates, record.testKey) ? (
+                <TestResultPopover result={testResult(outboundTestStates, record.testKey)!} />
+              ) : isTesting(outboundTestStates, record.testKey) ? (
+                <LoadingOutlined aria-hidden />
               ) : null}
               <Button
                 type="primary"
                 shape="circle"
                 size="small"
-                loading={isTesting(outboundTestStates, record.key)}
-                disabled={isUntestable(record) || isTesting(outboundTestStates, record.key)}
-                icon={<ThunderboltOutlined />}
+                loading={isTesting(outboundTestStates, record.testKey)}
+                disabled={isUntestable(record) || isTesting(outboundTestStates, record.testKey)}
+                icon={<ThunderboltOutlined aria-hidden />}
                 aria-label={t('check')}
                 onClick={() => onTest(record.key, testMode)}
               />

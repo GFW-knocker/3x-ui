@@ -23,16 +23,16 @@ import {
 } from '@ant-design/icons';
 
 import { useSubBalancersQuery } from '@/api/queries/useSubBalancersQuery';
-import { useSubBalancerMutations } from '@/api/queries/useSubBalancerMutations';
+import { togglePayload, useSubBalancerMutations } from '@/api/queries/useSubBalancerMutations';
 import { useInboundOptions } from '@/api/queries/useInboundOptions';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import type { AllSetting } from '@/models/setting';
 import { onNumber } from '@/utils/onNumber';
 import { SettingListItem } from '@/components/ui';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import type { SubBalancer, SubBalancerFormValues } from '@/schemas/subBalancer';
-import { PingConfigSchema, type PingConfigObject } from '@/schemas/observatory';
-import { DEFAULT_BURST_OBSERVATORY } from '@/pages/xray/balancers/balancer-helpers';
+import type { SubBalancer, SubBalancerFormValues, SubBalancerProblem } from '@/schemas/subBalancer';
+import type { PingConfigObject } from '@/schemas/observatory';
+import { DEFAULT_PING_CONFIG, parsePingConfig } from './subBalancerObservatory';
 import SubBalancerFormModal from './SubBalancerFormModal';
 import { catTabLabel } from './catTabLabel';
 import './SubscriptionFormatsTab.css';
@@ -44,16 +44,23 @@ const STRATEGY_COLORS: Record<string, string> = {
   roundRobin: 'purple',
 };
 
-// Single source for the burst-observatory ping defaults: the Zod schema and
-// DEFAULT_BURST_OBSERVATORY are kept in sync, so the tab just parses through it.
-const DEFAULT_PING_CONFIG = PingConfigSchema.parse({ ...DEFAULT_BURST_OBSERVATORY.pingConfig });
-
-function parsePingConfig(raw: string): PingConfigObject {
-  try {
-    return PingConfigSchema.parse(raw ? JSON.parse(raw) : {});
-  } catch {
-    return DEFAULT_PING_CONFIG;
-  }
+function ProblemTooltip({
+  problems,
+  inboundLabels,
+}: {
+  problems: SubBalancerProblem[];
+  inboundLabels: Map<number, string>;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div>
+      {problems.map((p) => {
+        const ids = (p.inboundIds ?? []).map((id) => inboundLabels.get(id) ?? `#${id}`).join(', ');
+        const base = t(`pages.settings.subBalancers.problem.${p.code}`);
+        return <div key={p.code}>{ids ? `${base}: ${ids}` : base}</div>;
+      })}
+    </div>
+  );
 }
 
 interface SubscriptionBalancersTabProps {
@@ -87,14 +94,7 @@ export default function SubscriptionBalancersTab({
   }
 
   async function toggleEnabled(balancer: SubBalancer) {
-    await update(balancer.id, {
-      remark: balancer.remark,
-      strategy: balancer.strategy,
-      inboundIds: balancer.inboundIds,
-      memberWeights: balancer.memberWeights ?? undefined,
-      sortOrder: balancer.sortOrder,
-      enabled: !balancer.enabled,
-    });
+    await update(balancer.id, togglePayload(balancer));
   }
 
   const observatoryEnabled = allSetting.subJsonObservatory !== '';
@@ -150,13 +150,34 @@ export default function SubscriptionBalancersTab({
       },
     },
     {
+      title: t('pages.settings.subBalancers.problems'),
+      key: 'problems',
+      width: 150,
+      render: (_: unknown, r: SubBalancer) => {
+        const problems = r.problems ?? [];
+        if (problems.length === 0) return null;
+        return (
+          <Tooltip title={<ProblemTooltip problems={problems} inboundLabels={inboundLabels} />}>
+            <Tag color="warning">
+              {t('pages.settings.subBalancers.problemsCount', { count: problems.length })}
+            </Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: t('pages.settings.subBalancers.enabled'),
       dataIndex: 'enabled',
       key: 'enabled',
       width: 80,
       align: 'center' as const,
       render: (_: unknown, r: SubBalancer) => (
-        <Switch size="small" checked={r.enabled} onChange={() => toggleEnabled(r)} />
+        <Switch
+          size="small"
+          aria-label={t('pages.settings.subBalancers.enabled')}
+          checked={r.enabled}
+          onChange={() => toggleEnabled(r)}
+        />
       ),
     },
     {
@@ -168,7 +189,7 @@ export default function SubscriptionBalancersTab({
           <Button
             aria-label={t('edit')}
             size="small"
-            icon={<EditOutlined />}
+            icon={<EditOutlined aria-hidden />}
             title={t('edit')}
             onClick={() => {
               setEditing(r);
@@ -181,7 +202,12 @@ export default function SubscriptionBalancersTab({
             cancelText={t('cancel')}
             onConfirm={() => remove(r.id)}
           >
-            <Button aria-label={t('delete')} size="small" danger icon={<DeleteOutlined />} />
+            <Button
+              aria-label={t('delete')}
+              size="small"
+              danger
+              icon={<DeleteOutlined aria-hidden />}
+            />
           </Popconfirm>
         </Space>
       ),
@@ -212,7 +238,7 @@ export default function SubscriptionBalancersTab({
       <div style={{ marginBottom: 12 }}>
         <Button
           type="primary"
-          icon={<PlusOutlined />}
+          icon={<PlusOutlined aria-hidden />}
           onClick={() => {
             setEditing(null);
             setModalOpen(true);
@@ -332,7 +358,7 @@ export default function SubscriptionBalancersTab({
           {
             key: 'balancers',
             label: catTabLabel(
-              <DeploymentUnitOutlined />,
+              <DeploymentUnitOutlined aria-hidden />,
               t('pages.settings.subBalancers.tabBalancers'),
               isMobile,
             ),
@@ -341,7 +367,7 @@ export default function SubscriptionBalancersTab({
           {
             key: 'observatory',
             label: catTabLabel(
-              <RadarChartOutlined />,
+              <RadarChartOutlined aria-hidden />,
               t('pages.settings.subBalancers.tabObservatory'),
               isMobile,
             ),
@@ -352,6 +378,7 @@ export default function SubscriptionBalancersTab({
       <SubBalancerFormModal
         open={modalOpen}
         balancer={editing}
+        panelObservatory={observatoryObj}
         onClose={() => setModalOpen(false)}
         onConfirm={onConfirm}
       />

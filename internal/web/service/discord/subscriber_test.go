@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -252,12 +253,135 @@ func TestCleanField_Protection(t *testing.T) {
 	}
 }
 
+func TestFormatEmbed_ForeignTextIsNotMarkdown(t *testing.T) {
+	sub := NewSubscriber(setupTestDB(t), nil)
+	const text = "a_b\n**x** [reset](https://attacker.example/) <@1> `c`"
+	const want = "a\\_b\n\\*\\*x\\*\\* \\[reset\\](https\\://attacker.example/) \\<@1\\> \\`c\\`"
+
+	for name, tc := range map[string]struct {
+		event eventbus.Event
+		field int
+	}{
+		"failed login username": {eventbus.Event{
+			Type: eventbus.EventLoginAttempt,
+			Data: &eventbus.LoginEventData{Username: text, IP: "2001:db8::1", Status: "fail", Time: "2026-10-15 02:52:22"},
+		}, 0},
+		"successful login username": {eventbus.Event{
+			Type: eventbus.EventLoginAttempt,
+			Data: &eventbus.LoginEventData{Username: text, IP: "2001:db8::1", Status: "success", Time: "2026-10-15 02:52:22"},
+		}, 0},
+		"node-reported xray error": {eventbus.Event{
+			Type:   eventbus.EventNodeDown,
+			Source: "node-1",
+			Data:   &eventbus.NodeHealthData{XrayError: text},
+		}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			embed, ok := sub.FormatEmbed(tc.event)
+			if !ok || len(embed.Fields) <= tc.field {
+				t.Fatalf("expected an alert with field %d, got ok=%v fields=%d", tc.field, ok, len(embed.Fields))
+			}
+			if got := embed.Fields[tc.field].Value; got != want {
+				t.Errorf("field value = %q, want %q", got, want)
+			}
+			// Only markup is escaped: the IP and time fields go out as written.
+			for _, f := range embed.Fields[tc.field+1:] {
+				if strings.Contains(f.Value, `\`) {
+					t.Errorf("field %q = %q, want it untouched", f.Name, f.Value)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatEmbed_ClientTrafficHigh(t *testing.T) {
+	sub := NewSubscriber(setupTestDB(t), nil)
+	clients := []eventbus.ClientTrafficUsage{
+		{Email: "team_a*", Bytes: 7 << 30},
+		{Email: "bob", Bytes: 5<<30 + 512<<20},
+	}
+	const listed = "team\\_a\\* — 7.00GB\nbob — 5.50GB"
+	for name, tc := range map[string]struct {
+		more int
+		want string
+	}{
+		"every client listed": {more: 0, want: listed},
+		"more than the list":  {more: 3, want: listed + "\n…and 3 more"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			embed, ok := sub.FormatEmbed(eventbus.Event{
+				Type:   eventbus.EventClientTrafficHigh,
+				Source: clients[0].Email,
+				Data:   &eventbus.ClientTrafficData{Clients: clients, More: tc.more, LimitMB: 5000, Minutes: 30},
+			})
+			if !ok || len(embed.Fields) != 1 {
+				t.Fatalf("expected one field, got ok=%v fields=%d", ok, len(embed.Fields))
+			}
+			if embed.Title != "Client traffic over 5000 MB within 30 minutes" || embed.Color != ColorOrange {
+				t.Errorf("title = %q color = 0x%X", embed.Title, embed.Color)
+			}
+			if got := embed.Fields[0]; got.Name != "Clients" || got.Value != tc.want {
+				t.Errorf("field = %q: %q, want Clients: %q", got.Name, got.Value, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatEmbed_SubLeakDetected(t *testing.T) {
+	sub := NewSubscriber(setupTestDB(t), NewDiscordService(setupTestDB(t)))
+	long := strings.Repeat("z", 300)
+	embed, ok := sub.FormatEmbed(eventbus.Event{
+		Type:   eventbus.EventSubLeakDetected,
+		Source: "sub-leaked",
+		Data: &eventbus.SubLeakData{
+			LimitIPs:    5,
+			WindowHours: 24,
+			Subscriptions: []eventbus.SubLeak{
+				{
+					Label:                 "sub-leaked",
+					Emails:                []string{"alice", "bob", "evil*\nperson", long},
+					MoreEmails:            2,
+					MoreEmailsApprox:      true,
+					DistinctIPs:           6,
+					DistinctIPsLowerBound: true,
+					SampleIPs:             []string{"198.51.100.1", "198.51.100.2"},
+				},
+				{Label: "other", Emails: []string{"carol"}, DistinctIPs: 7, SampleIPs: []string{"203.0.113.9"}},
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("expected embed for sub.leak.detected")
+	}
+	if embed.Title != "Suspected subscription sharing" || embed.Color != ColorRed {
+		t.Errorf("title = %q color = 0x%X", embed.Title, embed.Color)
+	}
+	if len(embed.Fields) != 2 {
+		t.Fatalf("fields = %+v, want one per subscription", embed.Fields)
+	}
+	first := embed.Fields[0]
+	if first.Name != "Suspected subscription sharing: 6+ distinct addresses (limit 5) within 24 hours" {
+		t.Errorf("first field name = %q", first.Name)
+	}
+	for _, want := range []string{"🔖 sub-leaked", "alice, bob, evil\\* person, zzz", "(+2 approx)", "🌐 198.51.100.1, 198.51.100.2"} {
+		if !strings.Contains(first.Value, want) {
+			t.Errorf("first field value %q lacks %q", first.Value, want)
+		}
+	}
+	if strings.Contains(first.Value, strings.Repeat("z", 129)) {
+		t.Errorf("first field did not cap a long label: %q", first.Value)
+	}
+	if second := embed.Fields[1]; second.Name != "Suspected subscription sharing: 7 distinct addresses (limit 5) within 24 hours" || !strings.Contains(second.Value, "🔖 other") {
+		t.Errorf("second field = %+v", second)
+	}
+}
+
 func TestHandleEvent_EndToEndWithServer(t *testing.T) {
 	settingService := setupTestDB(t)
 	_ = settingService.SetDiscordBotEnable(true)
 	_ = settingService.SetDiscordBotToken("test-token")
 	_ = settingService.SetDiscordChannelId("ch-test")
-	_ = settingService.SetDiscordEnabledEvents("login.attempt,outbound.down")
+	_ = settingService.SetDiscordEnabledEvents("login.attempt,xray.crash")
 
 	receivedCh := make(chan MessagePayload, 10)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,10 +399,10 @@ func TestHandleEvent_EndToEndWithServer(t *testing.T) {
 
 	sub := NewSubscriber(settingService, discordService)
 
-	// 1. Send enabled event (outbound.down)
+	// 1. Send enabled event (xray.crash)
 	sub.HandleEvent(eventbus.Event{
-		Type:      eventbus.EventOutboundDown,
-		Source:    "out-1",
+		Type:      eventbus.EventXrayCrash,
+		Source:    "xray",
 		Timestamp: time.Now().UTC(),
 	})
 
@@ -288,13 +412,13 @@ func TestHandleEvent_EndToEndWithServer(t *testing.T) {
 			t.Errorf("unexpected payload: %+v", p)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for outbound.down message")
+		t.Fatal("timed out waiting for xray.crash message")
 	}
 
-	// 2. Duplicate outbound.down within rate limit -> should be suppressed
+	// 2. Duplicate xray.crash within rate limit -> should be suppressed
 	sub.HandleEvent(eventbus.Event{
-		Type:      eventbus.EventOutboundDown,
-		Source:    "out-1",
+		Type:      eventbus.EventXrayCrash,
+		Source:    "xray",
 		Timestamp: time.Now().UTC(),
 	})
 
@@ -506,5 +630,31 @@ func TestFormatEmbed_ValueTypes(t *testing.T) {
 	})
 	if !ok || embedLogin.Color != ColorGreen {
 		t.Fatalf("expected green embed for Login success value type, got ok=%v", ok)
+	}
+}
+
+// The bus paces these; dropped here as well, the outage that lasts would never be told.
+func TestASecondOutageIsNotDroppedAsARepeat(t *testing.T) {
+	settings := setupTestDB(t)
+	for name, err := range map[string]error{
+		"enable": settings.SetDiscordBotEnable(true), "token": settings.SetDiscordBotToken("t"),
+		"channel": settings.SetDiscordChannelId("c"), "events": settings.SetDiscordEnabledEvents("node.down,node.up"),
+	} {
+		if err != nil {
+			t.Fatalf("set %s: %v", name, err)
+		}
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	svc := NewDiscordService(settings)
+	svc.SetBaseURL(server.URL)
+	svc.SetHTTPClient(server.Client())
+	subscriber := NewSubscriber(settings, svc)
+	for _, kind := range []eventbus.EventType{eventbus.EventNodeDown, eventbus.EventNodeUp, eventbus.EventNodeDown} {
+		subscriber.HandleEvent(eventbus.Event{Type: kind, Source: "node-a"})
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("%d messages for down, up and down, want 3", calls.Load())
 	}
 }

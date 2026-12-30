@@ -169,6 +169,30 @@ func TestPipeBothWaysClosesWhenBothSidesFinish(t *testing.T) {
 	}
 }
 
+func TestPipeBothWaysHardErrorWakesSilentRead(t *testing.T) {
+	client, a := tcpPair(t)
+	b, server := tcpPair(t)
+	done := make(chan struct{})
+	go func() { defer close(done); pipeBothWays(a, b) }()
+	if _, err := client.Write([]byte("ready")); err != nil {
+		t.Fatal(err)
+	}
+	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var marker [5]byte
+	if _, err := io.ReadFull(server, marker[:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = server.SetReadDeadline(time.Time{})
+	_ = a.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = b.Close()
+		<-done
+		t.Fatal("hard copy error left the other direction waiting for a silent peer")
+	}
+}
+
 // liveUDPSession returns a session whose udpConn is connected to the returned
 // peer, so a test can hand receive() one exact reply datagram.
 func liveUDPSession(t *testing.T) (*socks5UDPSession, *net.UDPConn) {
@@ -295,5 +319,78 @@ func TestNewSocks5UDPSessionGivesUpOnSilentServer(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("newSocks5UDPSession still blocked 2s past the associate deadline: a silent SOCKS5 server parks the tunnel's delivery path")
+	}
+}
+
+// startFakeSocks5UDP serves just enough no-auth SOCKS5 for UDP ASSOCIATE to
+// succeed, pointing every association at one UDP socket nobody reads.
+func startFakeSocks5UDP(t *testing.T) string {
+	t.Helper()
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	t.Cleanup(func() { _ = sink.Close() })
+	port := sink.LocalAddr().(*net.UDPAddr).Port
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				var greeting [4]byte
+				var associate [10]byte
+				if _, err := io.ReadFull(c, greeting[:]); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x00})
+				if _, err := io.ReadFull(c, associate[:]); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(port >> 8), byte(port)})
+				_, _ = io.Copy(io.Discard, c)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// Each fresh tunnel source port bought a SOCKS5 association and a UDP socket with no
+// per-peer bound, so one client could take the host's UDP ports from everyone.
+func TestUDPRelayCapsSessionsPerPeer(t *testing.T) {
+	relay := NewUDPRelay(SocksRelay{Addr: startFakeSocks5UDP(t), Password: "x"}, nil)
+	defer relay.Close()
+	dst := netip.MustParseAddrPort("192.0.2.1:53")
+
+	for n := 1; n < maxUDPSessionsPerPeer; n++ {
+		relay.slots.acquire("greedy")
+	}
+	relay.Handle(netip.MustParseAddrPort("10.8.1.5:1000"), dst, "greedy", []byte("x"))
+	relay.Handle(netip.MustParseAddrPort("10.8.1.5:1001"), dst, "greedy", []byte("x"))
+	relay.Handle(netip.MustParseAddrPort("10.8.1.6:1000"), dst, "modest", []byte("x"))
+
+	relay.mu.Lock()
+	_, last := relay.sessions[netip.MustParseAddrPort("10.8.1.5:1000")]
+	_, excess := relay.sessions[netip.MustParseAddrPort("10.8.1.5:1001")]
+	_, other := relay.sessions[netip.MustParseAddrPort("10.8.1.6:1000")]
+	relay.mu.Unlock()
+	if !last || excess || !other {
+		t.Fatalf("sessions: greedy's last allowed = %v, greedy's excess = %v, modest's = %v; want true, false, true", last, excess, other)
+	}
+
+	relay.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !relay.slots.acquire("greedy") {
+		if time.Now().After(deadline) {
+			t.Fatal("closing greedy's session never released its slot")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
