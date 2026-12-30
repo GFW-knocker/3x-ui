@@ -291,8 +291,6 @@
       "free": "剩余",
       "openSockets": "打开的套接字",
       "throughputSub": "网卡总计",
-      "healthWarm": "{list} — 偏高",
-      "healthCritical": "{list} — 危险",
       "panel": "面板",
       "threads": "线程",
       "uptime": "运行时间",

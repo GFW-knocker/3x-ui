@@ -291,8 +291,6 @@
       "free": "آزاد",
       "openSockets": "اتصال باز",
       "throughputSub": "کل اینترفیس",
-      "healthWarm": "{list} — رو به گرم شدن",
-      "healthCritical": "{list} — بحرانی",
       "panel": "پنل",
       "threads": "نخ‌ها",
       "uptime": "مدت کارکرد",

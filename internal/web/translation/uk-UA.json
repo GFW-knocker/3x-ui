@@ -291,8 +291,6 @@
       "free": "вільно",
       "openSockets": "відкритих сокетів",
       "throughputSub": "Разом за інтерфейсом",
-      "healthWarm": "{list} — підвищене навантаження",
-      "healthCritical": "{list} — критичний рівень",
       "panel": "Панель",
       "threads": "Потоки",
       "uptime": "Час роботи",

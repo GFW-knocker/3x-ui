@@ -291,8 +291,6 @@
       "free": "free",
       "openSockets": "open sockets",
       "throughputSub": "Interface total",
-      "healthWarm": "{list} — running warm",
-      "healthCritical": "{list} — critical",
       "panel": "Panel",
       "threads": "Threads",
       "uptime": "Uptime",

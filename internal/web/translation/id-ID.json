@@ -291,8 +291,6 @@
       "free": "tersisa",
       "openSockets": "soket terbuka",
       "throughputSub": "Total antarmuka",
-      "healthWarm": "{list} — mulai tinggi",
-      "healthCritical": "{list} — kritis",
       "panel": "Panel",
       "threads": "Thread",
       "uptime": "Waktu aktif",

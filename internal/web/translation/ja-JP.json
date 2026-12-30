@@ -291,8 +291,6 @@
       "free": "空き",
       "openSockets": "オープンソケット",
       "throughputSub": "インターフェース合計",
-      "healthWarm": "{list} — 高めです",
-      "healthCritical": "{list} — 危険水準",
       "panel": "パネル",
       "threads": "スレッド",
       "uptime": "稼働時間",

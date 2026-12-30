@@ -291,8 +291,6 @@
       "free": "متاح",
       "openSockets": "مقابس مفتوحة",
       "throughputSub": "إجمالي الواجهة",
-      "healthWarm": "{list} — مرتفع قليلاً",
-      "healthCritical": "{list} — حرج",
       "panel": "اللوحة",
       "threads": "الخيوط",
       "uptime": "مدة التشغيل",

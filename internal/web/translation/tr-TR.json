@@ -291,8 +291,6 @@
       "free": "boş",
       "openSockets": "açık soket",
       "throughputSub": "Arayüz toplamı",
-      "healthWarm": "{list} — yükseliyor",
-      "healthCritical": "{list} — kritik",
       "panel": "Panel",
       "threads": "İş parçacıkları",
       "uptime": "Çalışma süresi",

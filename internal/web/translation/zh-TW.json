@@ -291,8 +291,6 @@
       "free": "剩餘",
       "openSockets": "開啟的通訊端",
       "throughputSub": "網路介面總計",
-      "healthWarm": "{list} — 偏高",
-      "healthCritical": "{list} — 危險",
       "panel": "面板",
       "threads": "執行緒",
       "uptime": "執行時間",

@@ -291,8 +291,6 @@
       "free": "voľné",
       "openSockets": "otvorené sockety",
       "throughputSub": "Celkom za rozhranie",
-      "healthWarm": "{list} — zvýšená záťaž",
-      "healthCritical": "{list} — kritický stav",
       "panel": "Panel",
       "threads": "Vlákna",
       "uptime": "Čas prevádzky",

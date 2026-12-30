@@ -146,20 +146,6 @@
   margin: 0 4px;
 }
 
-.ov-health {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-}
-
-.ov-health-mark {
-  width: 14px;
-  height: 1px;
-  background: currentColor;
-  flex: none;
-}
-
 .ov-rule {
   height: 1px;
   border: 0;

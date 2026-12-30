@@ -291,8 +291,6 @@
       "free": "trống",
       "openSockets": "socket đang mở",
       "throughputSub": "Tổng theo giao diện mạng",
-      "healthWarm": "{list} — đang cao",
-      "healthCritical": "{list} — nguy cấp",
       "panel": "Panel",
       "threads": "Luồng",
       "uptime": "Thời gian chạy",

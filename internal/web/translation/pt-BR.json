@@ -291,8 +291,6 @@
       "free": "livre",
       "openSockets": "sockets abertos",
       "throughputSub": "Total da interface",
-      "healthWarm": "{list} — um pouco alto",
-      "healthCritical": "{list} — crítico",
       "panel": "Painel",
       "threads": "Threads",
       "uptime": "Tempo ativo",

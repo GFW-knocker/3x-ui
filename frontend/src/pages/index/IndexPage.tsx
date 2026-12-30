@@ -11,12 +11,6 @@ import {
 } from '@ant-design/icons';
 
 import { HttpUtil, CPUFormatter, SizeFormatter, ClipboardManager, FileManager } from '@/utils';
-import {
-  USAGE_CRIT_COLOR,
-  USAGE_CRIT_PERCENT,
-  USAGE_WARN_COLOR,
-  USAGE_WARN_PERCENT,
-} from '@/models/status';
 import { useTheme } from '@/hooks/useTheme';
 import { useStatusQuery } from '@/api/queries/useStatusQuery';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
@@ -174,26 +168,6 @@ export default function IndexPage() {
   const totalDisk = status.disk.total;
   const freeDisk = Math.max(0, totalDisk - status.disk.current);
 
-  const health = useMemo(() => {
-    const items = [
-      { name: t('pages.index.cpu'), value: status.cpu.percent },
-      { name: t('pages.index.memory'), value: status.mem.percent },
-      { name: t('pages.index.swap'), value: status.swap.percent },
-      { name: t('pages.index.storage'), value: status.disk.percent },
-    ];
-    const list = (xs: typeof items) => xs.map((i) => `${i.name} ${i.value.toFixed(0)}%`).join(', ');
-    const crit = items.filter((i) => i.value >= USAGE_CRIT_PERCENT);
-    if (crit.length)
-      return {
-        text: t('pages.index.healthCritical', { list: list(crit) }),
-        color: USAGE_CRIT_COLOR,
-      };
-    const warm = items.filter((i) => i.value >= USAGE_WARN_PERCENT);
-    if (warm.length)
-      return { text: t('pages.index.healthWarm', { list: list(warm) }), color: USAGE_WARN_COLOR };
-    return null;
-  }, [status, t]);
-
   return (
     <ConfigProvider theme={antdThemeConfig}>
       {messageContextHolder}
@@ -245,13 +219,6 @@ export default function IndexPage() {
                     onOpenPanelUpdate={() => setPanelUpdateOpen(true)}
                     onOpenVersionSwitch={() => setVersionOpen(true)}
                   />
-
-                  {health && (
-                    <div className="ov-health" style={{ color: health.color }}>
-                      <span className="ov-health-mark" />
-                      {health.text}
-                    </div>
-                  )}
 
                   <hr className="ov-rule" />
 
